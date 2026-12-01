@@ -347,23 +347,24 @@ func TestDegradationGeminiExplicitReasoningOverridesNoThinkingSuffix(t *testing.
 					info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: req.Model}, OriginModelName: modelName}
 					adaptor := relay.GetAdaptor(apiType)
 					adaptor.Init(info)
-					value, err := adaptor.ConvertOpenAIRequest(c, info, req)
+					value, err := convertDegradationProbeRequest(c, info, adaptor, req, &degradation_setting.ModelProbeBinding{ReasoningEffort: tc.effort})
 					require.NoError(t, err)
 					converted := value.(*dto.GeminiChatRequest)
 					thinking := converted.GenerationConfig.ThinkingConfig
 					if tc.effort == "" {
-						assert.Equal(t, modelName, req.Model)
 						if adapterEnabled {
+							assert.Equal(t, "gemini-2.5-flash", req.Model)
 							require.NotNil(t, thinking)
 							assert.Equal(t, lo.ToPtr(0), thinking.ThinkingBudget)
 						} else {
 							assert.Nil(t, thinking)
+							assert.Equal(t, modelName, req.Model)
 						}
 					} else {
 						assert.Equal(t, "gemini-2.5-flash", info.UpstreamModelName)
 						require.NotNil(t, thinking)
 						assert.Equal(t, lo.ToPtr(tc.budget), thinking.ThinkingBudget)
-						assert.True(t, thinking.IncludeThoughts)
+						assert.Equal(t, lo.ToPtr(true), thinking.IncludeThoughts)
 					}
 					assert.Equal(t, lo.ToPtr(uint(tc.budget+256)), converted.GenerationConfig.MaxOutputTokens)
 				})
@@ -484,11 +485,13 @@ func TestDegradationOpenAIReasoningOffRequest(t *testing.T) {
 			require.NoError(t, applyProbeReasoningParams(req, &degradation_setting.ModelProbeBinding{ReasoningEffort: "off"}, 256, constant.APITypeOpenAI))
 			c, _ := gin.CreateTestContext(httptest.NewRecorder())
 			info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeOpenAI, UpstreamModelName: req.Model}, OriginModelName: modelName}
-			value, err := (&openai.Adaptor{}).ConvertOpenAIRequest(c, info, req)
+			value, err := convertDegradationProbeRequest(c, info, &openai.Adaptor{}, req, &degradation_setting.ModelProbeBinding{ReasoningEffort: "off"})
 			require.NoError(t, err)
 			body, err := common.Marshal(value)
 			require.NoError(t, err)
 			assert.Equal(t, "none", gjson.GetBytes(body, "reasoning_effort").String())
+			assert.False(t, gjson.GetBytes(body, "reasoning").Exists())
+			assert.Equal(t, modelName, info.OriginModelName)
 			assert.Equal(t, int64(256), gjson.GetBytes(body, "max_completion_tokens").Int())
 			assert.False(t, gjson.GetBytes(body, "max_tokens").Exists())
 		})
@@ -511,14 +514,38 @@ func TestDegradationOpenAIExplicitReasoningOverridesModelSuffix(t *testing.T) {
 			require.NoError(t, applyProbeReasoningParams(req, &degradation_setting.ModelProbeBinding{ReasoningEffort: tc.effort}, 256, constant.APITypeOpenAI))
 			c, _ := gin.CreateTestContext(httptest.NewRecorder())
 			info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeOpenAI, UpstreamModelName: req.Model}, OriginModelName: tc.model}
-			value, err := (&openai.Adaptor{}).ConvertOpenAIRequest(c, info, req)
+			value, err := convertDegradationProbeRequest(c, info, &openai.Adaptor{}, req, &degradation_setting.ModelProbeBinding{ReasoningEffort: tc.effort})
 			require.NoError(t, err)
 			body, err := common.Marshal(value)
 			require.NoError(t, err)
 			assert.Equal(t, tc.wantModel, gjson.GetBytes(body, "model").String())
 			assert.Equal(t, tc.wantEffort, gjson.GetBytes(body, "reasoning_effort").String())
+			assert.False(t, gjson.GetBytes(body, "reasoning").Exists())
+			assert.Equal(t, tc.model, info.OriginModelName)
 			assert.Equal(t, tc.wantLimit, gjson.GetBytes(body, "max_completion_tokens").Int())
 			assert.False(t, gjson.GetBytes(body, "max_tokens").Exists())
+		})
+	}
+}
+
+func TestDegradationNewAPIProbeIncludesReasoningField(t *testing.T) {
+	for _, tc := range []struct {
+		effort     string
+		wantEffort string
+	}{
+		{"off", "none"},
+		{"low", "low"},
+		{"medium", "medium"},
+		{"high", "high"},
+	} {
+		t.Run(tc.effort, func(t *testing.T) {
+			req := &dto.GeneralOpenAIRequest{Model: "gpt-6.1-sol", MaxTokens: lo.ToPtr(uint(256))}
+			require.NoError(t, applyProbeReasoningParams(req, &degradation_setting.ModelProbeBinding{ReasoningEffort: tc.effort}, 256, constant.APITypeNewAPI))
+			body, err := common.Marshal(req)
+			require.NoError(t, err)
+			assert.Equal(t, "gpt-6.1-sol", gjson.GetBytes(body, "model").String())
+			assert.Equal(t, tc.wantEffort, gjson.GetBytes(body, "reasoning_effort").String())
+			assert.Equal(t, tc.wantEffort, gjson.GetBytes(body, "reasoning.effort").String())
 		})
 	}
 }

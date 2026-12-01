@@ -59,7 +59,7 @@ func (c *QuotaClamp) Error() string {
 // AuditMap renders the clamp as the marker stored under a log's
 // admin_info.quota_saturation. Centralized here so every billing path (consume
 // logs, task billing logs, task compensation logs) records the same shape.
-func (c *QuotaClamp) AuditMap() map[string]interface{} {
+func (c *QuotaClamp) AuditMap() map[string]any {
 	if c == nil {
 		return nil
 	}
@@ -69,7 +69,7 @@ func (c *QuotaClamp) AuditMap() map[string]interface{} {
 	if math.IsNaN(c.Original) || math.IsInf(c.Original, 0) {
 		original = fmt.Sprintf("%g", c.Original)
 	}
-	return map[string]interface{}{
+	return map[string]any{
 		"op":       c.Op,
 		"kind":     c.Kind,
 		"original": original,

@@ -19,12 +19,12 @@ For commercial licensing, please contact support@quantumnous.com
 import { createFileRoute, redirect } from '@tanstack/react-router'
 
 import { DegradationCheckPage } from '@/features/degradation-check'
-import { getFreshModuleAccess } from '@/lib/nav-modules'
+import { getModuleAccessForGuard } from '@/lib/nav-modules'
 import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
 
 export const Route = createFileRoute('/degradation-check')({
-  beforeLoad: async ({ location }) => {
+  beforeLoad: async ({ context, location }) => {
     const { auth } = useAuthStore.getState()
     if (!auth.user) {
       throw redirect({
@@ -33,7 +33,10 @@ export const Route = createFileRoute('/degradation-check')({
       })
     }
 
-    const access = await getFreshModuleAccess('degradationCheck')
+    const access = await getModuleAccessForGuard(
+      context.queryClient,
+      'degradationCheck'
+    )
     if (!access.enabled && auth.user.role < ROLE.ADMIN) {
       throw redirect({ to: '/' })
     }

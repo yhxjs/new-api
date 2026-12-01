@@ -75,16 +75,20 @@ export function DegradationCheckPage() {
   const user = useAuthStore((state) => state.auth.user)
   const isAdmin = user ? user.role >= ROLE.ADMIN : false
   const canConfigure = user?.role === ROLE.SUPER_ADMIN
-  const canReadLogs = hasPermission(
-    user,
-    ADMIN_PERMISSION_RESOURCES.CHANNEL,
-    ADMIN_PERMISSION_ACTIONS.READ
-  )
-  const canOperate = hasPermission(
-    user,
-    ADMIN_PERMISSION_RESOURCES.CHANNEL,
-    ADMIN_PERMISSION_ACTIONS.OPERATE
-  )
+  const canReadLogs =
+    isAdmin &&
+    hasPermission(
+      user,
+      ADMIN_PERMISSION_RESOURCES.CHANNEL,
+      ADMIN_PERMISSION_ACTIONS.READ
+    )
+  const canOperate =
+    isAdmin &&
+    hasPermission(
+      user,
+      ADMIN_PERMISSION_RESOURCES.CHANNEL,
+      ADMIN_PERMISSION_ACTIONS.OPERATE
+    )
 
   const [search, setSearch] = useState('')
   const [statusFilter, setStatusFilter] =

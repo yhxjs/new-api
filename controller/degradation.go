@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -15,6 +16,7 @@ import (
 	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/QuantumNous/new-api/setting/degradation_setting"
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 )
 
 type DegradationOverviewStats struct {
@@ -30,12 +32,24 @@ type DegradationOverviewStats struct {
 	AggregationError bool `json:"aggregation_error"`
 }
 
+const DegradationTimelineSlots = 60
+
+type DegradationSlotItem struct {
+	ID              int64  `json:"id,omitempty"`
+	Time            string `json:"time,omitempty"`
+	Status          int    `json:"status"` // 1=通过, 2=答案不符, 3=错误, 4=超时, 0=无数据
+	LatencyMs       int    `json:"latency_ms,omitempty"`
+	TokenCount      int    `json:"token_count,omitempty"`
+	ReasoningTokens int    `json:"reasoning_tokens,omitempty"` // 仅管理员可见
+	Detail          string `json:"detail,omitempty"`
+}
+
 type DegradationProbeTimeline struct {
-	ProbeID         string  `json:"probe_id"`
-	ProbeName       string  `json:"probe_name"`
-	PassRate        float64 `json:"pass_rate"`
-	TotalExecutions int64   `json:"total_executions"`
-	Slots           []int   `json:"slots"` // 24 个状态格: 1=通过, 2=答案不符, 3=错误, 4=超时, 0=无数据
+	ProbeID         string                `json:"probe_id"`
+	ProbeName       string                `json:"probe_name"`
+	PassRate        float64               `json:"pass_rate"`
+	TotalExecutions int64                 `json:"total_executions"`
+	Slots           []DegradationSlotItem `json:"slots"` // 近 60 次执行记录: 1=通过, 2=答案不符, 3=错误, 4=超时, 0=无数据
 }
 
 type DegradationSnapshotItem struct {
@@ -53,6 +67,7 @@ type DegradationModelItem struct {
 	ModelName       string                     `json:"model_name"`
 	Enabled         bool                       `json:"enabled"`
 	ReasoningEffort string                     `json:"reasoning_effort,omitempty"` // 仅管理员可见
+	Protocol        string                     `json:"protocol,omitempty"`         // 仅管理员可见
 	PassRate        float64                    `json:"pass_rate"`
 	TotalExecutions int64                      `json:"total_executions"`
 	AvgLatencyMs    int                        `json:"avg_latency_ms"`
@@ -220,42 +235,25 @@ func computeDegradationOverview() *DegradationOverviewResponse {
 		}
 	}
 
-	latestLogs, latestErr := model.GetDegradationLatestLogsSince(since24h)
-	latestLogsByKey := make(map[key]model.DegradationCheckLog)
-	if latestErr != nil {
-		common.SysError(fmt.Sprintf("failed to load latest degradation logs for overview: %v", latestErr))
-		aggregationError = true
-	} else {
-		for _, l := range latestLogs {
-			latestLogsByKey[key{channelID: l.ChannelId, modelName: l.ModelName, probeID: l.ProbeId}] = l
-		}
+	type resolvedModelTarget struct {
+		modelName        string
+		binding          degradation_setting.ModelProbeBinding
+		hasBinding       bool
+		applicableProbes []degradation_setting.ProbeConfig
+	}
+	type resolvedChannelTarget struct {
+		target  degradation_setting.DetectionTarget
+		channel *model.Channel
+		models  []resolvedModelTarget
 	}
 
-	// 24h slots need per-row timestamps, so they are streamed in batches and
-	// folded into a fixed-size grid instead of materializing the whole window.
-	slotsByTarget := make(map[key][24]int)
-	if err := model.FoldDegradationSlotRowsSince(since24h, 1000, func(row model.DegradationSlotRow) {
-		k := key{channelID: row.ChannelId, modelName: row.ModelName, probeID: row.ProbeId}
-		slots := slotsByTarget[k]
-		applySlotRow(&slots, row.Status, row.CreatedAt, now)
-		slotsByTarget[k] = slots
-	}); err != nil {
-		common.SysError(fmt.Sprintf("failed to fold degradation slots for overview: %v", err))
-		aggregationError = true
-	}
-
-	activeTargetsCount := 0
-	// Top-level figures are folded in while walking the displayed targets, so
-	// history from channels or models removed from the probe config never
-	// skews them (the SQL aggregation intentionally spans all log rows).
-	var totalExecs, passedCount, mismatchCount, errorCount int64
-	channelGroups := make([]DegradationChannelGroup, 0, len(setting.Targets))
-
+	var targetKeys []model.DegradationTargetKey
 	probeMap := make(map[string]degradation_setting.ProbeConfig, len(setting.Probes))
 	for _, p := range setting.Probes {
 		probeMap[p.ID] = p
 	}
 
+	resolvedTargets := make([]resolvedChannelTarget, 0, len(setting.Targets))
 	for _, target := range setting.Targets {
 		channel := channelsByID[target.ChannelID]
 		if channel == nil {
@@ -267,14 +265,87 @@ func computeDegradationOverview() *DegradationOverviewResponse {
 			models = channel.GetModels()
 		}
 
-		bindingsMap := make(map[string]degradation_setting.ModelProbeBinding)
+		bindingsMap := make(map[string]degradation_setting.ModelProbeBinding, len(target.Bindings))
 		for _, b := range target.Bindings {
 			bindingsMap[b.ModelName] = b
 		}
 
-		modelItems := make([]DegradationModelItem, 0, len(models))
+		resolvedModels := make([]resolvedModelTarget, 0, len(models))
 		for _, m := range models {
 			binding, hasBinding := bindingsMap[m]
+			var bindingPtr *degradation_setting.ModelProbeBinding
+			if hasBinding {
+				bCopy := binding
+				bindingPtr = &bCopy
+			}
+			applicableProbes := applicableProbesForBinding(setting, probeMap, bindingPtr)
+			for _, p := range applicableProbes {
+				targetKeys = append(targetKeys, model.DegradationTargetKey{
+					ChannelId: target.ChannelID,
+					ModelName: m,
+					ProbeId:   p.ID,
+				})
+			}
+			resolvedModels = append(resolvedModels, resolvedModelTarget{
+				modelName:        m,
+				binding:          binding,
+				hasBinding:       hasBinding,
+				applicableProbes: applicableProbes,
+			})
+		}
+
+		resolvedTargets = append(resolvedTargets, resolvedChannelTarget{
+			target:  target,
+			channel: channel,
+			models:  resolvedModels,
+		})
+	}
+
+	recentLogsByTarget, recentLogsErr := model.GetDegradationRecentLogsByTarget(targetKeys, DegradationTimelineSlots)
+	if recentLogsErr != nil {
+		common.SysError(fmt.Sprintf("failed to load recent degradation logs for overview: %v", recentLogsErr))
+		aggregationError = true
+	}
+
+	activeTargetsCount := 0
+	// Determine upfront whether any enabled target has executions within the
+	// 24-hour window. If so, all models and probes strictly report within that
+	// window without mixing in >24h historical rows; otherwise the overview
+	// falls back to the recent slot history across all targets consistently.
+	var global24hTotal int64
+	for _, rt := range resolvedTargets {
+		for _, rm := range rt.models {
+			isEnabled := rt.channel.Status == common.ChannelStatusEnabled
+			if rm.hasBinding {
+				isEnabled = isEnabled && rm.binding.Enabled
+			}
+			if !isEnabled {
+				continue
+			}
+			for _, p := range rm.applicableProbes {
+				k := key{channelID: rt.target.ChannelID, modelName: rm.modelName, probeID: p.ID}
+				if pStat := statsByKey[k]; pStat != nil {
+					global24hTotal += pStat.total
+				}
+			}
+		}
+	}
+	use24h := global24hTotal > 0
+
+	var globalAgg targetStat
+	channelGroups := make([]DegradationChannelGroup, 0, len(resolvedTargets))
+
+	for _, rt := range resolvedTargets {
+		target := rt.target
+		channel := rt.channel
+
+		modelItems := make([]DegradationModelItem, 0, len(rt.models))
+		for _, rm := range rt.models {
+			m := rm.modelName
+			binding := rm.binding
+			hasBinding := rm.hasBinding
+			applicableProbes := rm.applicableProbes
+
 			isEnabled := channel.Status == common.ChannelStatusEnabled
 			if hasBinding {
 				isEnabled = isEnabled && binding.Enabled
@@ -283,53 +354,83 @@ func computeDegradationOverview() *DegradationOverviewResponse {
 				activeTargetsCount++
 			}
 
-			var bindingPtr *degradation_setting.ModelProbeBinding
-			if hasBinding {
-				bindingPtr = &binding
-			}
-			applicableProbes := applicableProbesForBinding(setting, probeMap, bindingPtr)
-
-			probeTimelines := make([]DegradationProbeTimeline, 0, len(applicableProbes))
 			var modelAgg targetStat
+			probeTimelines := make([]DegradationProbeTimeline, 0, len(applicableProbes))
 
 			for _, p := range applicableProbes {
 				k := key{channelID: target.ChannelID, modelName: m, probeID: p.ID}
-				pStat := statsByKey[k]
-				if pStat != nil {
-					modelAgg.total += pStat.total
-					modelAgg.passed += pStat.passed
-					modelAgg.latencySum += pStat.latencySum
-					// 已暂停的模型不再巡检，其残留的窗口内历史只保留在模型
-					// 维度里，不计入全局口径（与前端隐藏暂停模型的展示一致）。
-					if isEnabled {
-						totalExecs += pStat.total
-						passedCount += pStat.passed
-						mismatchCount += pStat.mismatched
-						errorCount += pStat.failed
+				var p24h targetStat
+				if pStat := statsByKey[k]; pStat != nil {
+					p24h = *pStat
+				}
+
+				targetKey := model.DegradationTargetKey{
+					ChannelId: target.ChannelID,
+					ModelName: m,
+					ProbeId:   p.ID,
+				}
+				targetLogs := recentLogsByTarget[targetKey]
+				slots := make([]DegradationSlotItem, DegradationTimelineSlots)
+				n := len(targetLogs)
+				if n > DegradationTimelineSlots {
+					n = DegradationTimelineSlots
+				}
+				startIdx := DegradationTimelineSlots - n
+				var slotStat targetStat
+				for i := 0; i < n; i++ {
+					l := targetLogs[n-1-i]
+					slotStat.total++
+					slotStat.latencySum += int64(l.LatencyMs)
+					switch l.Status {
+					case model.DegradationStatusPassed:
+						slotStat.passed++
+					case model.DegradationStatusMismatched:
+						slotStat.mismatched++
+					case model.DegradationStatusError, model.DegradationStatusTimeout:
+						slotStat.failed++
+					}
+					slots[startIdx+i] = DegradationSlotItem{
+						ID:              l.ID,
+						Time:            l.CreatedAt.Format(time.RFC3339),
+						Status:          l.Status,
+						LatencyMs:       l.LatencyMs,
+						TokenCount:      l.TokenCount,
+						ReasoningTokens: l.ReasoningTokens,
+						Detail:          l.Detail,
 					}
 				}
 
+				effectiveStat := p24h
+				if !use24h {
+					effectiveStat = slotStat
+				}
+
+				modelAgg.total += effectiveStat.total
+				modelAgg.passed += effectiveStat.passed
+				modelAgg.mismatched += effectiveStat.mismatched
+				modelAgg.failed += effectiveStat.failed
+				modelAgg.latencySum += effectiveStat.latencySum
+
+				if isEnabled {
+					// 已暂停的模型不再巡检，其残留历史只保留在模型维度里，
+					// 不计入全局口径（与前端隐藏暂停模型的展示一致）。
+					globalAgg.total += effectiveStat.total
+					globalAgg.passed += effectiveStat.passed
+					globalAgg.mismatched += effectiveStat.mismatched
+					globalAgg.failed += effectiveStat.failed
+				}
+
+				pTotal := effectiveStat.total
 				pPassRate := 100.0
-				if pStat != nil && pStat.total > 0 {
-					pPassRate = float64(pStat.passed) / float64(pStat.total) * 100.0
+				if pTotal > 0 {
+					pPassRate = float64(effectiveStat.passed) / float64(pTotal) * 100.0
 				}
-
-				var slots [24]int
-				if s, ok := slotsByTarget[k]; ok {
-					slots = s
-				}
-
-				var pTotal int64
-				if pStat != nil {
-					pTotal = pStat.total
-				}
-
 				probeTimelines = append(probeTimelines, DegradationProbeTimeline{
 					ProbeID:         p.ID,
 					ProbeName:       p.Name,
 					PassRate:        pPassRate,
 					TotalExecutions: pTotal,
-					Slots:           slots[:],
+					Slots:           slots,
 				})
 			}
 
@@ -342,9 +443,14 @@ func computeDegradationOverview() *DegradationOverviewResponse {
 
 			var latestLog *model.DegradationCheckLog
 			for _, p := range applicableProbes {
-				if ll, ok := latestLogsByKey[key{channelID: target.ChannelID, modelName: m, probeID: p.ID}]; ok {
-					if latestLog == nil || ll.ID > latestLog.ID {
-						llCopy := ll
+				targetKey := model.DegradationTargetKey{
+					ChannelId: target.ChannelID,
+					ModelName: m,
+					ProbeId:   p.ID,
+				}
+				if targetLogs, ok := recentLogsByTarget[targetKey]; ok && len(targetLogs) > 0 {
+					if latestLog == nil || targetLogs[0].ID > latestLog.ID {
+						llCopy := targetLogs[0]
 						latestLog = &llCopy
 					}
 				}
@@ -368,6 +474,7 @@ func computeDegradationOverview() *DegradationOverviewResponse {
 				ModelName:       m,
 				Enabled:         isEnabled,
 				ReasoningEffort: binding.ReasoningEffort,
+				Protocol:        binding.Protocol,
 				PassRate:        mPassRate,
 				TotalExecutions: modelAgg.total,
 				AvgLatencyMs:    avgLatency,
@@ -384,43 +491,22 @@ func computeDegradationOverview() *DegradationOverviewResponse {
 	}
 
 	passRate := 100.0
-	if totalExecs > 0 {
-		passRate = float64(passedCount) / float64(totalExecs) * 100.0
+	if globalAgg.total > 0 {
+		passRate = float64(globalAgg.passed) / float64(globalAgg.total) * 100.0
 	}
 
 	return &DegradationOverviewResponse{
 		Stats: DegradationOverviewStats{
 			PassRate:         passRate,
-			TotalExecutions:  int(totalExecs),
-			MismatchCount:    int(mismatchCount),
-			ErrorCount:       int(errorCount),
+			TotalExecutions:  int(globalAgg.total),
+			MismatchCount:    int(globalAgg.mismatched),
+			ErrorCount:       int(globalAgg.failed),
 			ActiveTargets:    activeTargetsCount,
 			NextRunSeconds:   nextRunSecs,
 			Enabled:          setting.Enabled,
 			AggregationError: aggregationError,
 		},
 		Channels: channelGroups,
-	}
-}
-
-// applySlotRow folds one probe execution into the 24-hour slot grid. Within
-// one hour the most severe outcome wins: error/timeout > mismatch > passed.
-func applySlotRow(slots *[24]int, status int, createdAt time.Time, now time.Time) {
-	diffHours := int(now.Sub(createdAt).Hours())
-	if diffHours < 0 || diffHours >= 24 {
-		return
-	}
-	slotIdx := 23 - diffHours
-	if slotIdx >= 0 && slotIdx < 24 {
-		current := slots[slotIdx]
-		if status == model.DegradationStatusError || status == model.DegradationStatusTimeout {
-			slots[slotIdx] = status
-		} else if status == model.DegradationStatusMismatched &&
-			current != model.DegradationStatusError && current != model.DegradationStatusTimeout {
-			slots[slotIdx] = status
-		} else if current == 0 {
-			slots[slotIdx] = status
-		}
 	}
 }
 
@@ -443,6 +529,9 @@ func GetDegradationOverview(c *gin.Context) {
 	}
 	role := c.GetInt("role")
 	canReadDetails := role >= common.RoleAdminUser && authz.Can(c.GetInt("id"), role, authz.ChannelRead)
+	if c.GetBool("use_access_token") && !c.GetBool("access_token_legacy") {
+		canReadDetails = canReadDetails && service.AccessTokenScopeGranted(c.GetStringSlice("access_token_scopes"), service.AccessTokenScopeOf(authz.ChannelRead))
+	}
 	setting := degradation_setting.GetDegradationSetting()
 
 	// 深度复制并根据权限与脱敏设置脱敏
@@ -470,11 +559,32 @@ func GetDegradationOverview(c *gin.Context) {
 				PassRate:        m.PassRate,
 				TotalExecutions: m.TotalExecutions,
 				AvgLatencyMs:    m.AvgLatencyMs,
-				Probes:          append([]DegradationProbeTimeline{}, m.Probes...),
+				Probes:          make([]DegradationProbeTimeline, 0, len(m.Probes)),
+			}
+
+			for _, p := range m.Probes {
+				pCopy := DegradationProbeTimeline{
+					ProbeID:         p.ProbeID,
+					ProbeName:       p.ProbeName,
+					PassRate:        p.PassRate,
+					TotalExecutions: p.TotalExecutions,
+					Slots:           make([]DegradationSlotItem, len(p.Slots)),
+				}
+				for sIdx, slot := range p.Slots {
+					slotCopy := slot
+					if !canReadDetails {
+						slotCopy.ID = 0
+						slotCopy.ReasoningTokens = 0
+						slotCopy.Detail = ""
+					}
+					pCopy.Slots[sIdx] = slotCopy
+				}
+				mCopy.Probes = append(mCopy.Probes, pCopy)
 			}
 
 			if canReadDetails {
 				mCopy.ReasoningEffort = m.ReasoningEffort
+				mCopy.Protocol = m.Protocol
 			}
 
 			if m.LatestSnapshot != nil {
@@ -504,6 +614,53 @@ func GetDegradationLogs(c *gin.Context) {
 	channelID, _ := strconv.Atoi(c.Query("channel_id"))
 	modelName := c.Query("model_name")
 	status, _ := strconv.Atoi(c.Query("status"))
+	logID, _ := strconv.ParseInt(c.Query("log_id"), 10, 64)
+	if logID <= 0 {
+		logID, _ = strconv.ParseInt(c.Query("id"), 10, 64)
+	}
+	if logID > 0 {
+		log, err := model.GetDegradationLogById(logID)
+		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				c.JSON(http.StatusOK, gin.H{
+					"success": true,
+					"message": "",
+					"data": gin.H{
+						"items": []*model.DegradationCheckLog{},
+						"total": 0,
+					},
+				})
+				return
+			}
+			c.JSON(http.StatusOK, gin.H{
+				"success": false,
+				"message": err.Error(),
+			})
+			return
+		}
+		if (channelID > 0 && log.ChannelId != channelID) ||
+			(modelName != "" && log.ModelName != modelName) ||
+			(status > 0 && log.Status != status) {
+			c.JSON(http.StatusOK, gin.H{
+				"success": true,
+				"message": "",
+				"data": gin.H{
+					"items": []*model.DegradationCheckLog{},
+					"total": 0,
+				},
+			})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{
+			"success": true,
+			"message": "",
+			"data": gin.H{
+				"items": []*model.DegradationCheckLog{log},
+				"total": 1,
+			},
+		})
+		return
+	}
 	page, _ := strconv.Atoi(c.Query("page"))
 	pageSize, _ := strconv.Atoi(c.Query("page_size"))
 

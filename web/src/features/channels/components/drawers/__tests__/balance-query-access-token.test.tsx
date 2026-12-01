@@ -36,6 +36,11 @@ import { channelsQueryKeys } from '../../../lib'
 import { channelSchema } from '../../../types'
 import { ChannelsProvider } from '../../channels-provider'
 import { ChannelMutateDrawer } from '../channel-mutate-drawer'
+import {
+  balanceQueryAuxiliaryResponse,
+  channelVerificationProof,
+} from './balance-query-test-fixtures'
+import { BalanceQueryTestRouter } from './balance-query-test-router'
 
 const previousUser = useAuthStore.getState().auth.user
 let queryClient: QueryClient
@@ -44,17 +49,23 @@ afterEach(() => {
   cleanup()
   queryClient?.clear()
   useAuthStore.getState().auth.setUser(previousUser)
-  localStorage.removeItem('channel-advanced-settings-expanded')
 })
 
 test.each([
   {
+    name: 'editing a stored token without revealing it submits the replacement',
+    editedToken: 'pat-direct-replacement',
+    reveal: false,
+  },
+  {
     name: 'revealing a token then saving a name omits the unchanged token',
     editedToken: null,
+    reveal: true,
   },
   {
     name: 'editing a token after revealing it submits the replacement',
     editedToken: 'pat-replacement',
+    reveal: true,
   },
 ])(
   '$name',
@@ -95,8 +106,9 @@ test.each([
     useAuthStore
       .getState()
       .auth.setUser({ id: 1, username: 'root', role: ROLE.SUPER_ADMIN })
-    localStorage.setItem('channel-advanced-settings-expanded', 'true')
     vi.spyOn(api, 'get').mockImplementation(async (url) => {
+      const auxiliary = balanceQueryAuxiliaryResponse(url)
+      if (auxiliary) return auxiliary
       if (url === '/api/user/2fa/status' || url === '/api/user/passkey') {
         return { data: { success: true, data: { enabled: false } } }
       }
@@ -105,36 +117,52 @@ test.each([
       }
       throw new Error(`Unexpected request: ${url}`)
     })
-    vi.spyOn(api, 'post').mockResolvedValue({
-      data: {
-        success: true,
-        data: { key: 'sk-test', balance_query_access_token: 'pat-old' },
-      },
-    })
+    vi.spyOn(api, 'post').mockImplementation(async (url) =>
+      url === '/api/verify'
+        ? channelVerificationProof
+        : {
+            data: {
+              success: true,
+              data: { key: 'sk-test', balance_query_access_token: 'pat-old' },
+            },
+          }
+    )
     const update = vi
       .spyOn(api, 'put')
       .mockResolvedValue({ data: { success: true } })
     const user = userEvent.setup()
     render(
       <QueryClientProvider client={queryClient}>
-        <ChannelsProvider>
-          <ChannelMutateDrawer
-            open
-            currentRow={channel}
-            onOpenChange={vi.fn()}
-          />
-        </ChannelsProvider>
+        <BalanceQueryTestRouter>
+          <ChannelsProvider>
+            <ChannelMutateDrawer
+              open
+              currentRow={channel}
+              onOpenChange={vi.fn()}
+            />
+          </ChannelsProvider>
+        </BalanceQueryTestRouter>
       </QueryClientProvider>
     )
 
+    await user.click(
+      await screen.findByRole('tab', { name: /^Other Settings/ })
+    )
     const accessToken = await screen.findByLabelText('Access Token')
     expect(accessToken).toHaveValue('')
-    await user.click(screen.getByRole('button', { name: 'Reveal key' }))
-    await waitFor(() => expect(accessToken).toHaveValue('pat-old'))
+    if (testCase.reveal) {
+      await user.click(
+        screen.getByRole('tab', { name: /^Connection & Models/ })
+      )
+      await user.click(screen.getByRole('button', { name: 'Reveal key' }))
+      await user.click(screen.getByRole('tab', { name: /^Other Settings/ }))
+      await waitFor(() => expect(accessToken).toHaveValue('pat-old'))
+    }
     if (testCase.editedToken !== null) {
       await user.clear(accessToken)
       await user.paste(testCase.editedToken)
     }
+    await user.click(screen.getByRole('tab', { name: /^Connection & Models/ }))
     const name = screen.getByRole('textbox', { name: 'Name *' })
     await user.clear(name)
     await user.paste('Renamed upstream')
@@ -215,8 +243,9 @@ test.each([
     useAuthStore
       .getState()
       .auth.setUser({ id: 1, username: 'root', role: ROLE.SUPER_ADMIN })
-    localStorage.setItem('channel-advanced-settings-expanded', 'true')
     vi.spyOn(api, 'get').mockImplementation(async (url) => {
+      const auxiliary = balanceQueryAuxiliaryResponse(url)
+      if (auxiliary) return auxiliary
       if (url === '/api/user/2fa/status' || url === '/api/user/passkey') {
         return { data: { success: true, data: { enabled: false } } }
       }
@@ -225,26 +254,35 @@ test.each([
       }
       throw new Error(`Unexpected request: ${url}`)
     })
-    vi.spyOn(api, 'post').mockResolvedValue({
-      data: {
-        success: true,
-        data: { key: 'sk-test', balance_query_request: request },
-      },
-    })
+    vi.spyOn(api, 'post').mockImplementation(async (url) =>
+      url === '/api/verify'
+        ? channelVerificationProof
+        : {
+            data: {
+              success: true,
+              data: { key: 'sk-test', balance_query_request: request },
+            },
+          }
+    )
     const update = vi
       .spyOn(api, 'put')
       .mockResolvedValue({ data: { success: true } })
     const user = userEvent.setup()
     render(
       <QueryClientProvider client={queryClient}>
-        <ChannelsProvider>
-          <ChannelMutateDrawer
-            open
-            currentRow={channel}
-            onOpenChange={vi.fn()}
-          />
-        </ChannelsProvider>
+        <BalanceQueryTestRouter>
+          <ChannelsProvider>
+            <ChannelMutateDrawer
+              open
+              currentRow={channel}
+              onOpenChange={vi.fn()}
+            />
+          </ChannelsProvider>
+        </BalanceQueryTestRouter>
       </QueryClientProvider>
+    )
+    await user.click(
+      await screen.findByRole('tab', { name: /^Other Settings/ })
     )
     const url = await screen.findByRole('textbox', { name: 'URL' })
     const headers = screen.getByRole('textbox', { name: 'Headers' })
@@ -255,7 +293,9 @@ test.each([
         target: { value: '{"Authorization":"Bearer pat-new"}' },
       })
     }
+    await user.click(screen.getByRole('tab', { name: /^Connection & Models/ }))
     await user.click(screen.getByRole('button', { name: 'Reveal key' }))
+    await user.click(screen.getByRole('tab', { name: /^Other Settings/ }))
     await waitFor(() => expect(url).toHaveValue(request.url))
     expect(body).toHaveValue(request.body)
     if (action === 'replace before reveal') {

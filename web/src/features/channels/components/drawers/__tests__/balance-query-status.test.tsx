@@ -30,6 +30,8 @@ import { channelsQueryKeys } from '../../../lib'
 import { channelSchema } from '../../../types'
 import { ChannelsProvider } from '../../channels-provider'
 import { ChannelMutateDrawer } from '../channel-mutate-drawer'
+import { balanceQueryAuxiliaryResponse } from './balance-query-test-fixtures'
+import { BalanceQueryTestRouter } from './balance-query-test-router'
 
 const previousUser = useAuthStore.getState().auth.user
 let queryClient: QueryClient
@@ -38,7 +40,6 @@ afterEach(() => {
   cleanup()
   queryClient?.clear()
   useAuthStore.getState().auth.setUser(previousUser)
-  localStorage.removeItem('channel-advanced-settings-expanded')
 })
 
 test.each([
@@ -90,6 +91,8 @@ test.each([
       .getState()
       .auth.setUser({ id: 1, username: 'root', role: ROLE.SUPER_ADMIN })
     vi.spyOn(api, 'get').mockImplementation(async (url) => {
+      const auxiliary = balanceQueryAuxiliaryResponse(url)
+      if (auxiliary) return auxiliary
       if (url === '/api/user/2fa/status' || url === '/api/user/passkey') {
         return { data: { success: true, data: { enabled: false } } }
       }
@@ -98,30 +101,38 @@ test.each([
     const user = userEvent.setup()
     render(
       <QueryClientProvider client={queryClient}>
-        <ChannelsProvider>
-          <ChannelMutateDrawer
-            open
-            currentRow={channel}
-            onOpenChange={vi.fn()}
-          />
-        </ChannelsProvider>
+        <BalanceQueryTestRouter>
+          <ChannelsProvider>
+            <ChannelMutateDrawer
+              open
+              currentRow={channel}
+              onOpenChange={vi.fn()}
+            />
+          </ChannelsProvider>
+        </BalanceQueryTestRouter>
       </QueryClientProvider>
     )
 
-    const navigation = within(
-      screen.getByRole('navigation', { name: 'Channels' })
-    )
-    await user.click(
-      navigation.getByRole('button', { name: /^Advanced Settings/ })
-    )
-    const balanceQuery = navigation.getByRole('button', {
-      name: 'Balance Query',
+    const otherSettings = await screen.findByRole('tab', {
+      name: /^Other Settings/,
     })
+    await user.click(otherSettings)
+    const balanceQuery = screen.getByRole('group', { name: 'Balance Query' })
 
     if (testCase.configured) {
-      expect(balanceQuery).toHaveClass('text-primary')
+      expect(
+        within(balanceQuery).getByRole('img', { name: 'Configured' })
+      ).toBeVisible()
+      expect(
+        within(otherSettings).getByRole('img', { name: 'Configured' })
+      ).toBeVisible()
     } else {
-      expect(balanceQuery).not.toHaveClass('text-primary')
+      expect(
+        within(balanceQuery).queryByRole('img', { name: 'Configured' })
+      ).not.toBeInTheDocument()
+      expect(
+        within(otherSettings).queryByRole('img', { name: 'Configured' })
+      ).not.toBeInTheDocument()
     }
   }
 )

@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { cleanup, render, screen } from '@testing-library/react'
+import { cleanup, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, expect, test, vi } from 'vitest'
 
@@ -25,9 +25,10 @@ import { api } from '@/lib/api'
 import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
 
-import { CHANNEL_TYPE_NEW_API } from '../../../constants'
 import { ChannelsProvider } from '../../channels-provider'
 import { ChannelMutateDrawer } from '../channel-mutate-drawer'
+import { balanceQueryAuxiliaryResponse } from './balance-query-test-fixtures'
+import { BalanceQueryTestRouter } from './balance-query-test-router'
 
 const previousUser = useAuthStore.getState().auth.user
 let queryClient: QueryClient
@@ -36,7 +37,6 @@ afterEach(() => {
   cleanup()
   queryClient?.clear()
   useAuthStore.getState().auth.setUser(previousUser)
-  localStorage.removeItem('channel-advanced-settings-expanded')
 })
 
 test.each([
@@ -68,8 +68,10 @@ test.each([
     useAuthStore
       .getState()
       .auth.setUser({ id: 1, username: 'root', role: ROLE.SUPER_ADMIN })
-    vi.spyOn(api, 'get').mockResolvedValue({
-      data: { success: true, data: { enabled: false } },
+    vi.spyOn(api, 'get').mockImplementation(async (url) => {
+      const auxiliary = balanceQueryAuxiliaryResponse(url)
+      if (auxiliary) return auxiliary
+      throw new Error(`Unexpected request: ${url}`)
     })
     const create = vi
       .spyOn(api, 'post')
@@ -82,19 +84,22 @@ test.each([
     const user = userEvent.setup()
     render(
       <QueryClientProvider client={queryClient}>
-        <ChannelsProvider>
-          <ChannelMutateDrawer open currentRow={null} onOpenChange={vi.fn()} />
-        </ChannelsProvider>
+        <BalanceQueryTestRouter>
+          <ChannelsProvider>
+            <ChannelMutateDrawer
+              open
+              currentRow={null}
+              onOpenChange={vi.fn()}
+            />
+          </ChannelsProvider>
+        </BalanceQueryTestRouter>
       </QueryClientProvider>
     )
+    await user.click(await screen.findByRole('option', { name: /^New API / }))
     await user.type(
       screen.getByRole('textbox', { name: 'Name *' }),
       'New upstream'
     )
-    const type = screen.getByPlaceholderText('Search channel type...')
-    await user.clear(type)
-    await user.type(type, String(CHANNEL_TYPE_NEW_API))
-    await user.keyboard('{Enter}')
     await user.type(
       screen.getByRole('textbox', { name: 'Base URL' }),
       'https://upstream.example'
@@ -103,11 +108,16 @@ test.each([
       screen.getByRole('textbox', { name: 'API Key *' }),
       'sk-test'
     )
-    await user.click(screen.getByRole('button', { name: 'Fill All Models' }))
-    const advanced = screen.getByRole('button', {
-      name: /^Advanced Settings Request overrides/,
-    })
-    await user.click(advanced)
+    await user.type(
+      screen.getByRole('combobox', {
+        name: 'Select models or add custom ones',
+      }),
+      'gpt-test,'
+    )
+    await user.keyboard('{Escape}')
+    expect(screen.getByRole('button', { name: 'gpt-test' })).toBeVisible()
+    const otherSettings = screen.getByRole('tab', { name: /^Other Settings/ })
+    await user.click(otherSettings)
     await user.click(
       screen.getByRole('combobox', { name: 'Balance Query Mode' })
     )
@@ -115,12 +125,18 @@ test.each([
     if (testCase.mode !== 'Custom') {
       await user.type(screen.getByRole('textbox', { name: 'User ID' }), '42')
     }
-    await user.click(advanced)
-    expect(advanced).toHaveAttribute('aria-expanded', 'false')
-    await user.click(screen.getByRole('button', { name: 'Save changes' }))
+    await user.click(screen.getByRole('tab', { name: /^Connection & Models/ }))
+    expect(otherSettings).toHaveAttribute('aria-selected', 'false')
+    await user.click(screen.getByRole('button', { name: 'Create Channel' }))
 
+    await waitFor(() =>
+      expect(screen.getByLabelText(testCase.field)).toHaveAttribute(
+        'aria-invalid',
+        'true'
+      )
+    )
     expect(await screen.findByText(testCase.error)).toBeVisible()
-    expect(advanced).toHaveAttribute('aria-expanded', 'true')
+    expect(otherSettings).toHaveAttribute('aria-selected', 'true')
     expect(screen.getByLabelText(testCase.field)).toHaveAttribute(
       'aria-invalid',
       'true'

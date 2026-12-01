@@ -56,12 +56,20 @@ test.each<ModelProbeBinding | null>([
       />
     )
 
-    expect(screen.getByRole('combobox')).toHaveTextContent('Use model default')
+    expect(
+      screen.getByRole('combobox', {
+        name: 'Reasoning Effort / Thinking Budget',
+      })
+    ).toHaveTextContent('Use model default')
+    expect(
+      screen.getByRole('combobox', { name: 'Request Protocol' })
+    ).toHaveTextContent('Use channel default')
     await user.click(screen.getByRole('button', { name: 'Save' }))
     expect(onSave).toHaveBeenCalledWith({
       model_name: 'o3',
       enabled: true,
       probe_ids: undefined,
+      protocol: undefined,
       reasoning_effort: undefined,
       thinking_budget: undefined,
     })
@@ -91,6 +99,7 @@ test('inherited probes become an explicit subset only after unchecking one', asy
     model_name: 'o3',
     enabled: true,
     probe_ids: ['p2'],
+    protocol: undefined,
     reasoning_effort: undefined,
     thinking_budget: undefined,
   })
@@ -120,17 +129,23 @@ test('an explicit off binding remains off until the model default is selected', 
     model_name: 'gpt-5.1',
     enabled: false,
     probe_ids: ['p1'],
+    protocol: undefined,
     reasoning_effort: 'off',
     thinking_budget: undefined,
   })
 
-  await user.click(screen.getByRole('combobox'))
+  await user.click(
+    screen.getByRole('combobox', {
+      name: 'Reasoning Effort / Thinking Budget',
+    })
+  )
   await user.click(screen.getByRole('option', { name: 'Use model default' }))
   await user.click(screen.getByRole('button', { name: 'Save' }))
   expect(onSave).toHaveBeenLastCalledWith({
     model_name: 'gpt-5.1',
     enabled: false,
     probe_ids: ['p1'],
+    protocol: undefined,
     reasoning_effort: undefined,
     thinking_budget: undefined,
   })
@@ -174,11 +189,86 @@ test.each([
       model_name: 'o3',
       enabled: true,
       probe_ids: expectedProbeIds,
+      protocol: undefined,
       reasoning_effort: undefined,
       thinking_budget: undefined,
     })
   }
 )
+
+test('selecting a specific protocol saves the configured protocol', async () => {
+  const user = userEvent.setup()
+  const onSave = vi.fn()
+  render(
+    <ModelBindingDialog
+      open
+      onOpenChange={() => undefined}
+      modelName='claude-3-5-sonnet'
+      initialBinding={null}
+      probes={[probe]}
+      onSave={onSave}
+    />
+  )
+
+  await user.click(
+    screen.getByRole('combobox', {
+      name: 'Request Protocol',
+    })
+  )
+  await user.click(
+    screen.getByRole('option', { name: 'Anthropic (/v1/messages)' })
+  )
+  await user.click(screen.getByRole('button', { name: 'Save' }))
+
+  expect(onSave).toHaveBeenCalledWith({
+    model_name: 'claude-3-5-sonnet',
+    enabled: true,
+    probe_ids: undefined,
+    protocol: 'anthropic',
+    reasoning_effort: undefined,
+    thinking_budget: undefined,
+  })
+})
+
+test('switching protocol back to channel default clears the protocol', async () => {
+  const user = userEvent.setup()
+  const onSave = vi.fn()
+  render(
+    <ModelBindingDialog
+      open
+      onOpenChange={() => undefined}
+      modelName='gemini-2.5-pro'
+      initialBinding={{
+        model_name: 'gemini-2.5-pro',
+        enabled: true,
+        protocol: 'gemini',
+      }}
+      probes={[probe]}
+      onSave={onSave}
+    />
+  )
+
+  expect(
+    screen.getByRole('combobox', { name: 'Request Protocol' })
+  ).toHaveTextContent('Gemini (/v1beta/models/...)')
+
+  await user.click(
+    screen.getByRole('combobox', {
+      name: 'Request Protocol',
+    })
+  )
+  await user.click(screen.getByRole('option', { name: 'Use channel default' }))
+  await user.click(screen.getByRole('button', { name: 'Save' }))
+
+  expect(onSave).toHaveBeenCalledWith({
+    model_name: 'gemini-2.5-pro',
+    enabled: true,
+    probe_ids: undefined,
+    protocol: undefined,
+    reasoning_effort: undefined,
+    thinking_budget: undefined,
+  })
+})
 
 test('selecting a probe after deleting a bound probe preserves the explicit subset', async () => {
   const user = userEvent.setup()

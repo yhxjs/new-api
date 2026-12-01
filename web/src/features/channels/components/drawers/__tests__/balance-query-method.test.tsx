@@ -30,6 +30,8 @@ import { channelsQueryKeys } from '../../../lib'
 import { channelSchema } from '../../../types'
 import { ChannelsProvider } from '../../channels-provider'
 import { ChannelMutateDrawer } from '../channel-mutate-drawer'
+import { balanceQueryAuxiliaryResponse } from './balance-query-test-fixtures'
+import { BalanceQueryTestRouter } from './balance-query-test-router'
 
 const previousUser = useAuthStore.getState().auth.user
 let queryClient: QueryClient
@@ -38,7 +40,6 @@ afterEach(() => {
   cleanup()
   queryClient?.clear()
   useAuthStore.getState().auth.setUser(previousUser)
-  localStorage.removeItem('channel-advanced-settings-expanded')
 })
 
 test('switching a custom balance query from POST to GET clears its body and saves', async () => {
@@ -84,8 +85,9 @@ test('switching a custom balance query from POST to GET clears its body and save
   useAuthStore
     .getState()
     .auth.setUser({ id: 1, username: 'root', role: ROLE.SUPER_ADMIN })
-  localStorage.setItem('channel-advanced-settings-expanded', 'true')
   vi.spyOn(api, 'get').mockImplementation(async (url) => {
+    const auxiliary = balanceQueryAuxiliaryResponse(url)
+    if (auxiliary) return auxiliary
     if (url === '/api/user/2fa/status' || url === '/api/user/passkey') {
       return { data: { success: true, data: { enabled: false } } }
     }
@@ -100,12 +102,19 @@ test('switching a custom balance query from POST to GET clears its body and save
   const user = userEvent.setup()
   render(
     <QueryClientProvider client={queryClient}>
-      <ChannelsProvider>
-        <ChannelMutateDrawer open currentRow={channel} onOpenChange={vi.fn()} />
-      </ChannelsProvider>
+      <BalanceQueryTestRouter>
+        <ChannelsProvider>
+          <ChannelMutateDrawer
+            open
+            currentRow={channel}
+            onOpenChange={vi.fn()}
+          />
+        </ChannelsProvider>
+      </BalanceQueryTestRouter>
     </QueryClientProvider>
   )
 
+  await user.click(await screen.findByRole('tab', { name: /^Other Settings/ }))
   expect(
     await screen.findByRole('textbox', { name: 'Request Body' })
   ).toHaveValue('{"q":1}')

@@ -16,14 +16,17 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { QueryClient } from '@tanstack/react-query'
 import { beforeEach, describe, expect, test, vi } from 'vitest'
 
 import { ROLE } from '@/lib/roles'
 
 import { Route } from '../../../routes/degradation-check'
 
+const queryClient = new QueryClient()
+
 const mocks = vi.hoisted(() => ({
-  getFreshModuleAccess: vi.fn(),
+  getModuleAccessForGuard: vi.fn(),
   getState: vi.fn(),
   redirect: vi.fn((options: Record<string, unknown>) =>
     Object.assign(new Error('redirect'), { options })
@@ -36,19 +39,22 @@ vi.mock('@tanstack/react-router', () => ({
 }))
 vi.mock('../index', () => ({ DegradationCheckPage: () => null }))
 vi.mock('@/lib/nav-modules', () => ({
-  getFreshModuleAccess: mocks.getFreshModuleAccess,
+  getModuleAccessForGuard: mocks.getModuleAccessForGuard,
 }))
 vi.mock('@/stores/auth-store', () => ({
   useAuthStore: { getState: mocks.getState },
 }))
 
-type BeforeLoad = (args: { location: { href: string } }) => Promise<unknown>
+type BeforeLoad = (args: {
+  context: { queryClient: QueryClient }
+  location: { href: string }
+}) => Promise<unknown>
 const beforeLoad = (Route as unknown as { options: { beforeLoad: BeforeLoad } })
   .options.beforeLoad
 
 describe('degradation check route access', () => {
   beforeEach(() => {
-    mocks.getFreshModuleAccess.mockReset()
+    mocks.getModuleAccessForGuard.mockReset()
     mocks.getState.mockReset()
     mocks.redirect.mockClear()
   })
@@ -57,22 +63,28 @@ describe('degradation check route access', () => {
     mocks.getState.mockReturnValue({ auth: { user: null } })
 
     await expect(
-      beforeLoad({ location: { href: '/degradation-check?channel=7' } })
+      beforeLoad({
+        context: { queryClient },
+        location: { href: '/degradation-check?channel=7' },
+      })
     ).rejects.toThrow('redirect')
 
     expect(mocks.redirect).toHaveBeenCalledWith({
       to: '/sign-in',
       search: { redirect: '/degradation-check?channel=7' },
     })
-    expect(mocks.getFreshModuleAccess).not.toHaveBeenCalled()
+    expect(mocks.getModuleAccessForGuard).not.toHaveBeenCalled()
   })
 
   test('ordinary users are redirected home when navigation is disabled', async () => {
     mocks.getState.mockReturnValue({ auth: { user: { role: ROLE.USER } } })
-    mocks.getFreshModuleAccess.mockResolvedValue({ enabled: false })
+    mocks.getModuleAccessForGuard.mockResolvedValue({ enabled: false })
 
     await expect(
-      beforeLoad({ location: { href: '/degradation-check' } })
+      beforeLoad({
+        context: { queryClient },
+        location: { href: '/degradation-check' },
+      })
     ).rejects.toThrow('redirect')
     expect(mocks.redirect).toHaveBeenCalledWith({ to: '/' })
   })
@@ -83,12 +95,18 @@ describe('degradation check route access', () => {
     ['root with disabled navigation', ROLE.SUPER_ADMIN, false],
   ])('%s can open the page', async (_name, role, enabled) => {
     mocks.getState.mockReturnValue({ auth: { user: { role } } })
-    mocks.getFreshModuleAccess.mockResolvedValue({ enabled })
+    mocks.getModuleAccessForGuard.mockResolvedValue({ enabled })
 
     await expect(
-      beforeLoad({ location: { href: '/degradation-check' } })
+      beforeLoad({
+        context: { queryClient },
+        location: { href: '/degradation-check' },
+      })
     ).resolves.toBeUndefined()
-    expect(mocks.getFreshModuleAccess).toHaveBeenCalledWith('degradationCheck')
+    expect(mocks.getModuleAccessForGuard).toHaveBeenCalledWith(
+      queryClient,
+      'degradationCheck'
+    )
     expect(mocks.redirect).not.toHaveBeenCalled()
   })
 })

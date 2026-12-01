@@ -16,6 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { useQueryClient } from '@tanstack/react-query'
 import {
   Brain,
   ChevronDown,
@@ -24,12 +25,13 @@ import {
   FileCode,
   FileText,
   Lock,
+  Network,
   Play,
   Server,
   Sparkles,
   Zap,
 } from 'lucide-react'
-import { useId, useState } from 'react'
+import { useId, useState, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
@@ -38,12 +40,15 @@ import { Button } from '@/components/ui/button'
 import { triggerDegradationTargetRun } from '../api'
 import { DEGRADED_PASS_RATE, HEALTHY_PASS_RATE } from '../constants'
 import { localizeDegradationMessage } from '../lib/degradation-messages'
-import type {
-  DegradationModelItem,
-  DegradationProbeTimeline,
-  DegradationSnapshotItem,
+import {
+  DEGRADATION_TIMELINE_SLOTS,
+  type DegradationModelItem,
+  type DegradationProbeTimeline,
+  type DegradationSlotItem,
+  type DegradationSnapshotItem,
 } from '../types'
 import { LogDetailsDialog } from './log-details-dialog'
+import { TimelineStrip } from './timeline-strip'
 
 export type ModelChannelInstance = {
   channelId: number
@@ -59,16 +64,39 @@ type ChannelModelCardProps = {
   canOperate?: boolean
 }
 
+function getPassRateColor(rate: number | null): string {
+  if (rate === null) return 'text-muted-foreground'
+  if (rate >= HEALTHY_PASS_RATE) return 'text-emerald-500'
+  if (rate >= DEGRADED_PASS_RATE) return 'text-amber-500'
+  return 'text-rose-500'
+}
+
+function getStatusDotColor(passRate: number | null): string {
+  if (passRate === null) return 'bg-muted-foreground'
+  if (passRate >= HEALTHY_PASS_RATE) return 'bg-emerald-500'
+  if (passRate >= DEGRADED_PASS_RATE) return 'bg-amber-500'
+  return 'bg-rose-500'
+}
+
+function renderProbeIcon(idx: number) {
+  if (idx % 3 === 0) return <Lock className='h-3.5 w-3.5 text-amber-500' />
+  if (idx % 3 === 1) return <Code className='h-3.5 w-3.5 text-blue-500' />
+  return <FileCode className='h-3.5 w-3.5 text-purple-500' />
+}
+
 export function ChannelModelCard(props: ChannelModelCardProps) {
   const { t } = useTranslation()
-  const canReadLogs = props.canReadLogs ?? props.isAdmin ?? false
-  const canOperate = props.canOperate ?? props.isAdmin ?? false
+  const queryClient = useQueryClient()
+  const isAdmin = props.isAdmin ?? false
+  const canReadLogs = isAdmin && (props.canReadLogs ?? true)
+  const canOperate = isAdmin && (props.canOperate ?? true)
   const [expanded, setExpanded] = useState(true)
   const detailsId = useId()
   const [logDialogOpen, setLogDialogOpen] = useState(false)
   const [activeChannelId, setActiveChannelId] = useState<number | undefined>(
     undefined
   )
+  const [activeLogId, setActiveLogId] = useState<number | undefined>(undefined)
   const [testingChannelId, setTestingChannelId] = useState<number | null>(null)
 
   // 综合通过率与延迟
@@ -96,6 +124,9 @@ export function ChannelModelCard(props: ChannelModelCardProps) {
       const res = await triggerDegradationTargetRun(channelId, props.modelName)
       if (res.success) {
         toast.success(t('Probe executed successfully'))
+        void queryClient.invalidateQueries({
+          queryKey: ['degradation-overview'],
+        })
       } else {
         toast.error(
           localizeDegradationMessage(res.message, t('Failed to test probe'))
@@ -109,44 +140,32 @@ export function ChannelModelCard(props: ChannelModelCardProps) {
     }
   }
 
-  const handleOpenLogs = (channelId: number) => {
+  const handleOpenLogs = (channelId: number, logId?: number) => {
     setActiveChannelId(channelId)
+    setActiveLogId(logId)
     setLogDialogOpen(true)
   }
 
-  const getHealthBadge = (rate: number | null) => {
-    if (rate === null) {
-      return {
-        label: t('No Data'),
-        className: 'bg-muted text-muted-foreground',
-      }
+  let healthBadge = {
+    label: t('Critical Issue'),
+    className: 'bg-rose-500/10 text-rose-600 dark:text-rose-400',
+  }
+  if (avgPassRate === null) {
+    healthBadge = {
+      label: t('No Data'),
+      className: 'bg-muted text-muted-foreground',
     }
-    if (rate >= HEALTHY_PASS_RATE) {
-      return {
-        label: t('Healthy'),
-        className: 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400',
-      }
+  } else if (avgPassRate >= HEALTHY_PASS_RATE) {
+    healthBadge = {
+      label: t('Healthy'),
+      className: 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400',
     }
-    if (rate >= DEGRADED_PASS_RATE) {
-      return {
-        label: t('Degradation Risk'),
-        className: 'bg-amber-500/10 text-amber-600 dark:text-amber-400',
-      }
-    }
-    return {
-      label: t('Critical Issue'),
-      className: 'bg-rose-500/10 text-rose-600 dark:text-rose-400',
+  } else if (avgPassRate >= DEGRADED_PASS_RATE) {
+    healthBadge = {
+      label: t('Degradation Risk'),
+      className: 'bg-amber-500/10 text-amber-600 dark:text-amber-400',
     }
   }
-
-  const getPassRateColor = (rate: number | null) => {
-    if (rate === null) return 'text-muted-foreground'
-    if (rate >= HEALTHY_PASS_RATE) return 'text-emerald-500'
-    if (rate >= DEGRADED_PASS_RATE) return 'text-amber-500'
-    return 'text-rose-500'
-  }
-
-  const healthBadge = getHealthBadge(avgPassRate)
 
   return (
     <div className='bg-card/60 hover:border-primary/20 rounded-2xl border shadow-xs backdrop-blur-xs transition'>
@@ -229,7 +248,7 @@ export function ChannelModelCard(props: ChannelModelCardProps) {
               canOperate={canOperate}
               isTesting={testingChannelId === instance.channelId}
               onTest={() => handleTestChannelModel(instance.channelId)}
-              onOpenLogs={() => handleOpenLogs(instance.channelId)}
+              onOpenLogs={(logId) => handleOpenLogs(instance.channelId, logId)}
             />
           ))}
         </div>
@@ -242,6 +261,7 @@ export function ChannelModelCard(props: ChannelModelCardProps) {
         channelId={activeChannelId}
         modelName={props.modelName}
         isAdmin={canReadLogs}
+        targetLogId={activeLogId}
       />
     </div>
   )
@@ -260,158 +280,198 @@ function ChannelModelNodeView(props: {
   canOperate: boolean
   isTesting: boolean
   onTest: () => void
-  onOpenLogs: () => void
+  onOpenLogs: (logId?: number) => void
 }) {
   const { t } = useTranslation()
-  const { instance, isAdmin, canOperate } = props
 
   // 确保至少有一条探针时间线可显示
   const probeStrips: DegradationProbeTimeline[] =
-    instance.model.probes.length > 0
-      ? instance.model.probes
+    props.instance.model.probes.length > 0
+      ? props.instance.model.probes
       : [
           {
             probe_id: 'aggregated',
             probe_name: t('Aggregated Probes'),
-            pass_rate: instance.model.pass_rate,
-            total_executions: instance.model.total_executions,
-            slots: Array(24).fill(0) as number[],
+            pass_rate: props.instance.model.pass_rate,
+            total_executions: props.instance.model.total_executions,
+            slots: Array.from({ length: DEGRADATION_TIMELINE_SLOTS }, () => ({
+              status: 0,
+            })) as DegradationSlotItem[],
           },
         ]
 
-  // 当前用户选中的探针索引与时序格点索引（默认第 23 格，即最新/刚刚）
+  // 当前用户选中的探针索引与时序格点索引（默认指向最新/最后一条记录）
   const [selectedProbeIdx, setSelectedProbeIdx] = useState<number>(0)
-  const [selectedSlotIdx, setSelectedSlotIdx] = useState<number>(23)
-
   const activeProbe = probeStrips[selectedProbeIdx] || probeStrips[0]
+  const currentSlotsCount =
+    activeProbe.slots.length || DEGRADATION_TIMELINE_SLOTS
+  const [selectedSlotIdx, setSelectedSlotIdx] = useState<number>(
+    currentSlotsCount - 1
+  )
+
+  const safeSlotIdx =
+    activeProbe.slots.length > 0
+      ? Math.max(0, Math.min(selectedSlotIdx, activeProbe.slots.length - 1))
+      : 0
+  const isLatestSlot =
+    activeProbe.slots.length > 0 &&
+    safeSlotIdx === activeProbe.slots.length - 1
+
   const latestSnapshot: DegradationSnapshotItem | undefined =
-    instance.model.latest_snapshot
+    props.instance.model.latest_snapshot
 
-  // 状态点颜色
-  const getStatusDotColor = (passRate: number | null) => {
-    if (passRate === null) return 'bg-muted-foreground'
-    if (passRate >= HEALTHY_PASS_RATE) return 'bg-emerald-500'
-    if (passRate >= DEGRADED_PASS_RATE) return 'bg-amber-500'
-    return 'bg-rose-500'
+  const activeSlotRaw = activeProbe.slots[safeSlotIdx]
+  const activeSlot: DegradationSlotItem =
+    typeof activeSlotRaw === 'number'
+      ? { status: activeSlotRaw }
+      : (activeSlotRaw ?? { status: 0 })
+
+  const slotStatus = activeSlot.status
+
+  let diagnosisBadge = {
+    label: t('No Test Data'),
+    className: 'bg-muted text-muted-foreground border border-border/50',
   }
-
-  // 格点颜色
-  const getSlotColor = (status: number) => {
-    switch (status) {
-      case 1:
-        return 'bg-emerald-500 hover:bg-emerald-400'
-      case 2:
-        return 'bg-amber-500 hover:bg-amber-400'
-      case 3:
-      case 4:
-        return 'bg-rose-500 hover:bg-rose-400'
-      default:
-        return 'bg-muted/70 hover:bg-muted border border-border/40'
+  if (slotStatus === 1) {
+    diagnosisBadge = {
+      label: t('Verified / Passed'),
+      className:
+        'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20',
     }
-  }
-
-  // 计算当前查看格点的状态
-  const activeSlotStatus = activeProbe.slots[selectedSlotIdx] ?? 0
-  const isSelectedLatest = selectedSlotIdx === 23
-
-  // 还原状态文本与 Badge 样式
-  const getDiagnosisBadge = () => {
-    const status = isSelectedLatest
-      ? (latestSnapshot?.status ?? activeSlotStatus)
-      : activeSlotStatus
-
-    if (status === 1) {
-      return {
-        label: t('Verified / Passed'),
-        className:
-          'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20',
-      }
+  } else if (slotStatus === 2) {
+    diagnosisBadge = {
+      label: t('Mismatched / Degraded'),
+      className:
+        'bg-amber-500/10 text-amber-600 dark:text-amber-400 border border-amber-500/20',
     }
-    if (status === 2) {
-      return {
-        label: t('Mismatched / Degraded'),
-        className:
-          'bg-amber-500/10 text-amber-600 dark:text-amber-400 border border-amber-500/20',
-      }
-    }
-    if (status === 3 || status === 4) {
-      return {
-        label: t('Execution Error'),
-        className:
-          'bg-rose-500/10 text-rose-600 dark:text-rose-400 border border-rose-500/20',
-      }
-    }
-    return {
-      label: t('No Test Data'),
-      className: 'bg-muted text-muted-foreground border border-border/50',
+  } else if (slotStatus === 3 || slotStatus === 4) {
+    diagnosisBadge = {
+      label: t('Execution Error'),
+      className:
+        'bg-rose-500/10 text-rose-600 dark:text-rose-400 border border-rose-500/20',
     }
   }
 
-  const diagnosisBadge = getDiagnosisBadge()
-
-  // 判定归因文本
-  const getAttributionText = () => {
-    const status = isSelectedLatest
-      ? (latestSnapshot?.status ?? activeSlotStatus)
-      : activeSlotStatus
-
-    if (status === 1) {
-      return {
-        text: t('Passed - Full logic and expected tokens confirmed'),
-        className: 'text-emerald-600 dark:text-emerald-400 font-semibold',
-      }
+  let attribution = {
+    text: t('No test data recorded for this slot.'),
+    className: 'text-muted-foreground',
+  }
+  if (slotStatus === 1) {
+    attribution = {
+      text: t('Passed - Full logic and expected tokens confirmed'),
+      className: 'text-emerald-600 dark:text-emerald-400 font-semibold',
     }
-    if (status === 2) {
-      return {
-        text:
-          latestSnapshot?.detail ||
-          t(
-            'Mismatched - Output lacked expected reasoning keywords or hit exclusion filter'
-          ),
-        className: 'text-amber-600 dark:text-amber-400 font-semibold',
-      }
+  } else if (slotStatus === 2) {
+    attribution = {
+      text:
+        activeSlot.detail ||
+        t(
+          'Mismatched - Output lacked expected reasoning keywords or hit exclusion filter'
+        ),
+      className: 'text-amber-600 dark:text-amber-400 font-semibold',
     }
-    if (status === 3 || status === 4) {
-      return {
-        text:
-          latestSnapshot?.detail ||
-          t(
-            'Failed - Upstream HTTP error or timeout interrupted the execution'
-          ),
-        className: 'text-rose-600 dark:text-rose-400 font-semibold',
-      }
-    }
-    return {
-      text: t('No test data recorded for this slot.'),
-      className: 'text-muted-foreground',
+  } else if (slotStatus === 3 || slotStatus === 4) {
+    attribution = {
+      text:
+        activeSlot.detail ||
+        t(
+          'Failed - Upstream HTTP error or timeout interrupted the execution'
+        ),
+      className: 'text-rose-600 dark:text-rose-400 font-semibold',
     }
   }
 
-  const attribution = getAttributionText()
+  const isAggregatedFallback =
+    props.instance.model.probes.length === 0 &&
+    (props.instance.model.total_executions ?? 0) > 0
 
-  // 探针图标选择
-  const renderProbeIcon = (idx: number) => {
-    if (idx % 3 === 0) return <Lock className='h-3.5 w-3.5 text-amber-500' />
-    if (idx % 3 === 1) return <Code className='h-3.5 w-3.5 text-blue-500' />
-    return <FileCode className='h-3.5 w-3.5 text-purple-500' />
+  let overallLatency = t('N/A')
+  if (activeSlot.latency_ms && activeSlot.latency_ms > 0) {
+    overallLatency = `${activeSlot.latency_ms}ms`
+  } else if (
+    (slotStatus > 0 || isAggregatedFallback) &&
+    isLatestSlot &&
+    latestSnapshot?.latency_ms
+  ) {
+    overallLatency = `${latestSnapshot.latency_ms}ms`
   }
 
-  const getRateColor = (rate: number) => {
-    if (rate >= HEALTHY_PASS_RATE) return 'text-emerald-500'
-    if (rate >= DEGRADED_PASS_RATE) return 'text-amber-500'
-    return 'text-rose-500'
-  }
-
-  const getOverallLatency = () => {
-    if (latestSnapshot?.latency_ms) {
-      return `${latestSnapshot.latency_ms}ms`
+  let timeLabel = t('No Data')
+  if (slotStatus !== 0) {
+    if (activeSlot.time) {
+      const created = new Date(activeSlot.time)
+      timeLabel = Number.isNaN(created.getTime())
+        ? activeSlot.time
+        : new Intl.DateTimeFormat(undefined, {
+            month: 'short',
+            day: 'numeric',
+            hour: '2-digit',
+            minute: '2-digit',
+            second: '2-digit',
+          }).format(created)
+    } else {
+      const runsAgo = activeProbe.slots.length
+        ? activeProbe.slots.length - 1 - safeSlotIdx
+        : DEGRADATION_TIMELINE_SLOTS - 1 - safeSlotIdx
+      timeLabel =
+        runsAgo === 0
+          ? t('Just now')
+          : t('{{count}} runs ago', { count: runsAgo })
     }
-    return t('N/A')
   }
 
-  const hoursAgo = 23 - selectedSlotIdx
-  const timeLabel =
-    hoursAgo === 0 ? t('Just now') : t('{{count}}h ago', { count: hoursAgo })
+  let reasoningTokensCount = 0
+  if (activeSlot.reasoning_tokens && activeSlot.reasoning_tokens > 0) {
+    reasoningTokensCount = activeSlot.reasoning_tokens
+  } else if (
+    (slotStatus > 0 || isAggregatedFallback) &&
+    isLatestSlot &&
+    latestSnapshot?.reasoning_tokens
+  ) {
+    reasoningTokensCount = latestSnapshot.reasoning_tokens
+  }
+
+  let reasoningTokensLabel = '0'
+  if (reasoningTokensCount > 0) {
+    reasoningTokensLabel = String(reasoningTokensCount)
+  } else if (slotStatus === 0 && !isAggregatedFallback) {
+    reasoningTokensLabel = t('N/A')
+  }
+
+  let reasoningLatencyLabel = t('N/A')
+  if (reasoningTokensCount > 0) {
+    if (activeSlot.latency_ms && activeSlot.latency_ms > 0) {
+      reasoningLatencyLabel = `~${Math.round(activeSlot.latency_ms * 0.7)}ms`
+    } else if (isLatestSlot && props.instance.model.avg_latency_ms > 0) {
+      reasoningLatencyLabel = `~${Math.round(props.instance.model.avg_latency_ms * 0.7)}ms`
+    }
+  }
+
+  let triggeredProbeName = t('N/A')
+  if (slotStatus > 0) {
+    triggeredProbeName = activeProbe.probe_name
+  } else if (
+    isAggregatedFallback &&
+    isLatestSlot &&
+    latestSnapshot?.probe_name
+  ) {
+    triggeredProbeName = latestSnapshot.probe_name
+  }
+
+  let outputContentNode: ReactNode = (
+    <span className='text-muted-foreground italic'>
+      {t('No output excerpt available for this slot.')}
+    </span>
+  )
+  if (activeSlot.detail) {
+    outputContentNode = `"${activeSlot.detail}"`
+  } else if (slotStatus === 1) {
+    outputContentNode = (
+      <span className='text-emerald-600 dark:text-emerald-400'>
+        {t('Passed - output matched probe criteria.')}
+      </span>
+    )
+  }
 
   return (
     <div className='space-y-4 p-4 text-xs'>
@@ -421,31 +481,41 @@ function ChannelModelNodeView(props: {
           {/* 状态指示小圆点 */}
           <span
             className={`h-2.5 w-2.5 shrink-0 rounded-full ${getStatusDotColor(
-              instance.model.pass_rate
+              (props.instance.model.total_executions ?? 0) > 0
+                ? props.instance.model.pass_rate
+                : null
             )}`}
           />
 
           {/* 渠道名称与 ID */}
           <span className='text-foreground text-sm font-bold sm:text-base'>
-            {instance.channelName}
+            {props.instance.channelName}
           </span>
-          {instance.channelId > 0 && isAdmin && (
+          {props.instance.channelId > 0 && props.canReadLogs && (
             <span className='text-muted-foreground font-mono text-xs font-medium'>
-              #{instance.channelId}
+              #{props.instance.channelId}
             </span>
           )}
 
-          {/* 思考等级 Badge（仅管理员可见） */}
-          {isAdmin &&
-            instance.model.reasoning_effort &&
-            instance.model.reasoning_effort !== 'off' && (
+          {/* 思考等级 Badge（仅具备日志读取权限可见） */}
+          {props.canReadLogs &&
+            props.instance.model.reasoning_effort &&
+            props.instance.model.reasoning_effort !== 'off' && (
               <span className='flex items-center gap-1 rounded-full border border-purple-500/20 bg-purple-500/10 px-2.5 py-0.5 font-mono text-xs font-medium text-purple-600 dark:text-purple-400'>
                 <Brain className='h-3 w-3' />
                 {t('Thinking: {{effort}}', {
-                  effort: instance.model.reasoning_effort,
+                  effort: props.instance.model.reasoning_effort,
                 })}
               </span>
             )}
+
+          {/* 请求协议 Badge（仅具备日志读取权限可见） */}
+          {props.canReadLogs && props.instance.model.protocol && (
+            <span className='flex items-center gap-1 rounded-full border border-blue-500/20 bg-blue-500/10 px-2.5 py-0.5 font-mono text-xs font-medium text-blue-600 uppercase dark:text-blue-400'>
+              <Network className='h-3 w-3' />
+              {props.instance.model.protocol}
+            </span>
+          )}
 
           {/* 巡检中状态 Badge */}
           <span className='rounded-full border border-emerald-500/20 bg-emerald-500/10 px-2.5 py-0.5 text-xs font-medium text-emerald-600 dark:text-emerald-400'>
@@ -454,22 +524,34 @@ function ChannelModelNodeView(props: {
         </div>
 
         {/* 右侧统计信息与单测按钮 */}
-        <div className='text-muted-foreground flex flex-wrap items-center gap-4 text-xs'>
-          {instance.model.avg_latency_ms > 0 && (
+        <div className='text-muted-foreground flex flex-wrap items-center gap-3 text-xs'>
+          {props.instance.model.avg_latency_ms > 0 && (
             <div>
               <span>{t('Avg Latency:')} </span>
               <span className='text-foreground font-mono font-semibold'>
-                {`${instance.model.avg_latency_ms}ms`}
+                {`${props.instance.model.avg_latency_ms}ms`}
               </span>
             </div>
           )}
 
-          {canOperate && (
+          {props.canReadLogs && (
+            <Button
+              size='sm'
+              variant='outline'
+              className='bg-background h-7.5 px-2.5 text-xs font-medium'
+              onClick={() => props.onOpenLogs()}
+            >
+              <FileText className='text-muted-foreground mr-1 h-3 w-3' />
+              {t('Logs')}
+            </Button>
+          )}
+
+          {props.canOperate && (
             <Button
               size='sm'
               variant='outline'
               className='bg-background h-7.5 px-3 text-xs font-medium'
-              disabled={props.isTesting || instance.channelId <= 0}
+              disabled={props.isTesting || props.instance.channelId <= 0}
               onClick={props.onTest}
             >
               <Play className='text-muted-foreground mr-1 h-3 w-3' />
@@ -491,26 +573,29 @@ function ChannelModelNodeView(props: {
               })}
             </span>
             <div className='flex items-center gap-3'>
-              <span>{t('24h ago')}</span>
+              <span>{t('Recent 60 runs')}</span>
               <span className='text-muted-foreground/70 hidden sm:inline'>
                 {t('Click slot to diagnose reasoning snapshot')}
               </span>
-              <span>{t('Just now')}</span>
+              <span>{t('Latest')}</span>
             </div>
           </div>
 
           {/* 探针时序点阵列表 */}
           <div className='space-y-3.5'>
             {probeStrips.map((probe, pIdx) => {
-              const hasProbeData =
-                (instance.model.total_executions ?? 0) > 0 &&
-                (instance.model.probes.length === 0 ||
-                  probe.slots.some((slot) => slot > 0))
-
+              const occupiedSlots = probe.slots.filter(
+                (s) => (typeof s === 'number' ? s : s.status) > 0
+              ).length
               const executionCount =
                 typeof probe.total_executions === 'number'
                   ? probe.total_executions
-                  : probe.slots.filter((s) => s > 0).length
+                  : occupiedSlots
+
+              const hasProbeData =
+                executionCount > 0 &&
+                (props.instance.model.total_executions ?? 0) > 0 &&
+                (props.instance.model.probes.length === 0 || occupiedSlots > 0)
 
               return (
                 <div key={probe.probe_id} className='space-y-1.5'>
@@ -532,12 +617,12 @@ function ChannelModelNodeView(props: {
 
                       <div className='flex items-center gap-1'>
                         <span className='text-muted-foreground'>
-                          {t('Success rate')}:
+                          {t('Request success rate')}:
                         </span>
                         <span
                           className={`font-mono font-semibold ${
                             hasProbeData
-                              ? getRateColor(probe.pass_rate)
+                              ? getPassRateColor(probe.pass_rate)
                               : 'text-muted-foreground'
                           }`}
                         >
@@ -549,33 +634,18 @@ function ChannelModelNodeView(props: {
                     </div>
                   </div>
 
-                  {/* 24 个可交互时间格点 */}
-                  <div className='flex w-full items-center gap-1 sm:gap-1.5'>
-                    {probe.slots.map((status, sIdx) => {
-                      const isSelected =
-                        selectedProbeIdx === pIdx && selectedSlotIdx === sIdx
-
-                      return (
-                        <button
-                          // oxlint-disable-next-line react/no-array-index-key
-                          key={`probe-${probe.probe_id}-slot-${sIdx}`}
-                          type='button'
-                          aria-label={`${probe.probe_name} - ${23 - sIdx}h ago`}
-                          onClick={() => {
-                            setSelectedProbeIdx(pIdx)
-                            setSelectedSlotIdx(sIdx)
-                          }}
-                          className={`h-5 flex-1 cursor-pointer rounded-[3px] transition outline-none ${getSlotColor(
-                            status
-                          )} ${
-                            isSelected
-                              ? 'ring-offset-background z-10 scale-105 ring-2 ring-blue-500 ring-offset-2'
-                              : ''
-                          }`}
-                        />
-                      )
-                    })}
-                  </div>
+                  {/* 60 个可交互时间格点 */}
+                  <TimelineStrip
+                    probeName={probe.probe_name}
+                    slots={probe.slots}
+                    selectedSlotIdx={
+                      selectedProbeIdx === pIdx ? safeSlotIdx : undefined
+                    }
+                    onSelectSlot={(sIdx) => {
+                      setSelectedProbeIdx(pIdx)
+                      setSelectedSlotIdx(sIdx)
+                    }}
+                  />
                 </div>
               )
             })}
@@ -611,17 +681,17 @@ function ChannelModelNodeView(props: {
               </span>
             </div>
 
-            {/* 思考现场紫色卡片（仅管理员且配置了思考时展示） */}
-            {isAdmin &&
-              instance.model.reasoning_effort &&
-              instance.model.reasoning_effort !== 'off' && (
+            {/* 思考现场紫色卡片（仅具备日志读取权限且配置了思考时展示） */}
+            {props.canReadLogs &&
+              props.instance.model.reasoning_effort &&
+              props.instance.model.reasoning_effort !== 'off' && (
                 <div className='space-y-1.5 rounded-lg border border-purple-500/20 bg-purple-500/5 p-3 text-xs'>
                   <div className='flex items-center justify-between'>
                     <span className='font-medium text-purple-700 dark:text-purple-300'>
                       {t('Configured Reasoning Effort:')}
                     </span>
                     <span className='font-mono font-bold text-purple-700 dark:text-purple-300'>
-                      {instance.model.reasoning_effort}
+                      {props.instance.model.reasoning_effort}
                     </span>
                   </div>
 
@@ -630,9 +700,7 @@ function ChannelModelNodeView(props: {
                       {t('Reasoning Latency:')}
                     </span>
                     <span className='text-foreground font-mono font-medium'>
-                      {latestSnapshot?.reasoning_time_ms
-                        ? `${latestSnapshot.reasoning_time_ms}ms`
-                        : `${Math.round(instance.model.avg_latency_ms * 0.7)}ms`}
+                      {reasoningLatencyLabel}
                     </span>
                   </div>
 
@@ -641,8 +709,7 @@ function ChannelModelNodeView(props: {
                       {t('Reasoning Generated Tokens:')}
                     </span>
                     <span className='font-mono font-bold text-emerald-600 dark:text-emerald-400'>
-                      {latestSnapshot?.reasoning_tokens ||
-                        t('Available on execution')}
+                      {reasoningTokensLabel}
                     </span>
                   </div>
                 </div>
@@ -655,7 +722,7 @@ function ChannelModelNodeView(props: {
                   {t('Triggered Probe:')}
                 </span>
                 <span className='text-foreground max-w-[200px] truncate font-medium'>
-                  {latestSnapshot?.probe_name || t('N/A')}
+                  {triggeredProbeName}
                 </span>
               </div>
 
@@ -664,7 +731,7 @@ function ChannelModelNodeView(props: {
                   {t('Overall Response Latency:')}
                 </span>
                 <span className='text-foreground font-mono font-medium'>
-                  {getOverallLatency()}
+                  {overallLatency}
                 </span>
               </div>
 
@@ -682,13 +749,7 @@ function ChannelModelNodeView(props: {
                   {t('Upstream Final Output Content:')}
                 </div>
                 <div className='bg-background text-foreground max-h-24 overflow-y-auto rounded-lg border p-2.5 font-mono text-[11px] break-all whitespace-pre-wrap'>
-                  {latestSnapshot?.detail ? (
-                    `"${latestSnapshot.detail}"`
-                  ) : (
-                    <span className='text-muted-foreground italic'>
-                      {t('No output excerpt available for this slot.')}
-                    </span>
-                  )}
+                  {outputContentNode}
                 </div>
               </div>
             </div>
@@ -703,8 +764,17 @@ function ChannelModelNodeView(props: {
             {props.canReadLogs && (
               <button
                 type='button'
-                className='text-primary inline-flex cursor-pointer items-center gap-1 font-medium hover:underline'
-                onClick={props.onOpenLogs}
+                disabled={!activeSlot.id}
+                className={`inline-flex items-center gap-1 font-medium ${
+                  activeSlot.id
+                    ? 'text-primary cursor-pointer hover:underline'
+                    : 'text-muted-foreground/50 cursor-not-allowed'
+                }`}
+                onClick={() => {
+                  if (activeSlot.id) {
+                    props.onOpenLogs(activeSlot.id)
+                  }
+                }}
               >
                 <FileText className='h-3 w-3' />
                 {t('View Complete Payload')}

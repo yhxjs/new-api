@@ -152,7 +152,8 @@ func TestSubscriptionBalanceRefreshClearsFailureAfterModeSwitch(t *testing.T) {
 						require.NoError(t, channel.UpdatePreservingBalanceQueryToken(test.settings, true))
 
 						if refresh == "automatic" {
-							require.NoError(t, updateAllChannelsBalance())
+							_, balanceErr := updateAllChannelsBalance(context.Background(), func(int, int) {})
+							require.NoError(t, balanceErr)
 						} else {
 							recorder := httptest.NewRecorder()
 							ctx, _ := gin.CreateTestContext(recorder)
@@ -250,7 +251,8 @@ func TestSubscriptionBalanceRejectsInvalidUpstreamResponses(t *testing.T) {
 					} else {
 						assert.Error(t, err)
 					}
-					require.NoError(t, updateAllChannelsBalance())
+					_, balanceErr := updateAllChannelsBalance(context.Background(), func(int, int) {})
+					require.NoError(t, balanceErr)
 					var stored model.Channel
 					require.NoError(t, db.First(&stored, channel.Id).Error)
 					if !test.valid {

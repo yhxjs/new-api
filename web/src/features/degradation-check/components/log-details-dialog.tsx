@@ -18,7 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { useQuery } from '@tanstack/react-query'
 import { CheckCircle2, AlertTriangle, XCircle, RefreshCw } from 'lucide-react'
-import { useEffect, useId, useState } from 'react'
+import { useEffect, useId, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { Alert, AlertAction, AlertTitle } from '@/components/ui/alert'
@@ -41,6 +41,7 @@ type LogDetailsDialogProps = {
   channelId?: number
   modelName?: string
   isAdmin?: boolean
+  targetLogId?: number
 }
 
 const PAGE_SIZE = 20
@@ -52,28 +53,50 @@ export function LogDetailsDialog(props: LogDetailsDialogProps) {
     null
   )
   const [page, setPage] = useState(1)
+  const [activeLogIdFilter, setActiveLogIdFilter] = useState<
+    number | undefined
+  >(props.targetLogId)
 
-  // Switching target or reopening the dialog restarts at the first page.
+  // Switching target or reopening the dialog restarts at the first page and syncs targetLogId.
   useEffect(() => {
     setPage(1)
+    setActiveLogIdFilter(props.targetLogId)
     setSelectedLog(null)
-  }, [props.open, props.channelId, props.modelName])
+  }, [props.open, props.channelId, props.modelName, props.targetLogId])
 
   const logsQuery = useQuery({
-    queryKey: ['degradation-logs', props.channelId, props.modelName, page],
+    queryKey: [
+      'degradation-logs',
+      props.channelId,
+      props.modelName,
+      page,
+      activeLogIdFilter,
+    ],
     queryFn: () =>
       getDegradationLogs({
         channel_id: props.channelId,
         model_name: props.modelName,
         page,
         page_size: PAGE_SIZE,
+        log_id: activeLogIdFilter,
       }),
     enabled: props.open && (props.isAdmin ?? false),
   })
 
-  const logs = logsQuery.data?.data?.items || []
+  const logs = useMemo(
+    () => logsQuery.data?.data?.items || [],
+    [logsQuery.data?.data?.items]
+  )
   const total = logsQuery.data?.data?.total || 0
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE))
+
+  // Auto-expand target log when returned
+  useEffect(() => {
+    if (activeLogIdFilter && logs.length > 0) {
+      const match = logs.find((l) => l.id === activeLogIdFilter) ?? logs[0]
+      setSelectedLog(match)
+    }
+  }, [activeLogIdFilter, logs])
 
   const renderStatus = (status: number) => {
     switch (status) {
@@ -126,6 +149,26 @@ export function LogDetailsDialog(props: LogDetailsDialogProps) {
         </DialogHeader>
 
         <div className='flex-1 space-y-3 overflow-y-auto py-2 pr-1 text-xs'>
+          {activeLogIdFilter && (
+            <div className='flex items-center justify-between rounded-lg border border-primary/20 bg-primary/5 px-3 py-1.5 text-xs'>
+              <span className='text-foreground font-medium'>
+                {t('Viewing execution log #{{id}}', { id: activeLogIdFilter })}
+              </span>
+              <Button
+                size='sm'
+                variant='ghost'
+                className='h-6 text-xs text-primary hover:underline'
+                onClick={() => {
+                  setActiveLogIdFilter(undefined)
+                  setSelectedLog(null)
+                  setPage(1)
+                }}
+              >
+                {t('View all logs')}
+              </Button>
+            </div>
+          )}
+
           {logsQuery.isError && (
             <Alert variant='destructive'>
               <AlertTitle>
@@ -227,6 +270,12 @@ export function LogDetailsDialog(props: LogDetailsDialogProps) {
                         </div>
                       )}
 
+                      {log.token_count > 0 && (
+                        <div className='text-muted-foreground pt-1 text-[10px]'>
+                          {t('Tokens: {{count}}', { count: log.token_count })}
+                        </div>
+                      )}
+
                       {props.isAdmin && log.reasoning_tokens > 0 && (
                         <div className='text-muted-foreground pt-1 text-[10px]'>
                           {t('Reasoning Tokens: {{count}}', {
@@ -241,27 +290,34 @@ export function LogDetailsDialog(props: LogDetailsDialogProps) {
             })}
         </div>
 
-        {totalPages > 1 && (
+        {total > 0 && (
           <div className='flex items-center justify-between border-t pt-2 text-xs'>
-            <Button
-              size='sm'
-              variant='outline'
-              disabled={page <= 1 || logsQuery.isFetching}
-              onClick={() => setPage((p) => Math.max(1, p - 1))}
-            >
-              {t('Previous')}
-            </Button>
             <span className='text-muted-foreground font-mono'>
-              {t('Page {{page}} of {{totalPages}}', { page, totalPages })}
+              {t('Total')}: {total}
             </span>
-            <Button
-              size='sm'
-              variant='outline'
-              disabled={page >= totalPages || logsQuery.isFetching}
-              onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-            >
-              {t('Next')}
-            </Button>
+            {totalPages > 1 && (
+              <div className='flex items-center gap-2'>
+                <Button
+                  size='sm'
+                  variant='outline'
+                  disabled={page <= 1 || logsQuery.isFetching}
+                  onClick={() => setPage((p) => Math.max(1, p - 1))}
+                >
+                  {t('Previous')}
+                </Button>
+                <span className='text-muted-foreground font-mono'>
+                  {t('Page {{page}} of {{totalPages}}', { page, totalPages })}
+                </span>
+                <Button
+                  size='sm'
+                  variant='outline'
+                  disabled={page >= totalPages || logsQuery.isFetching}
+                  onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                >
+                  {t('Next')}
+                </Button>
+              </div>
+            )}
           </div>
         )}
 

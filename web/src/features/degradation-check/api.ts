@@ -41,6 +41,7 @@ export async function getDegradationLogs(params: {
   status?: number
   page?: number
   page_size?: number
+  log_id?: number
 }): Promise<DegradationLogsResponse> {
   const res = await api.get<DegradationLogsResponse>('/api/degradation/logs', {
     params,

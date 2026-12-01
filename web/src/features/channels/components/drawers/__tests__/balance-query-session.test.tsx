@@ -30,6 +30,11 @@ import { channelsQueryKeys } from '../../../lib'
 import { channelSchema, type Channel } from '../../../types'
 import { ChannelsProvider } from '../../channels-provider'
 import { ChannelMutateDrawer } from '../channel-mutate-drawer'
+import {
+  balanceQueryAuxiliaryResponse,
+  channelVerificationProof,
+} from './balance-query-test-fixtures'
+import { BalanceQueryTestRouter } from './balance-query-test-router'
 
 const previousUser = useAuthStore.getState().auth.user
 let queryClient: QueryClient
@@ -38,7 +43,6 @@ afterEach(() => {
   cleanup()
   queryClient?.clear()
   useAuthStore.getState().auth.setUser(previousUser)
-  localStorage.removeItem('channel-advanced-settings-expanded')
 })
 
 test.each([
@@ -94,8 +98,9 @@ test.each([
     useAuthStore
       .getState()
       .auth.setUser({ id: 1, username: 'root', role: ROLE.SUPER_ADMIN })
-    localStorage.setItem('channel-advanced-settings-expanded', 'true')
     vi.spyOn(api, 'get').mockImplementation(async (url) => {
+      const auxiliary = balanceQueryAuxiliaryResponse(url)
+      if (auxiliary) return auxiliary
       if (url === '/api/user/2fa/status' || url === '/api/user/passkey') {
         return { data: { success: true, data: { enabled: false } } }
       }
@@ -119,21 +124,28 @@ test.each([
         resolveReveal = resolve
       }
     )
-    const reveal = vi.spyOn(api, 'post').mockReturnValueOnce(pendingReveal)
+    let keyResponse: Promise<unknown> = pendingReveal
+    const reveal = vi.spyOn(api, 'post').mockImplementation(async (url) => {
+      if (url === '/api/verify') return channelVerificationProof
+      if (String(url).endsWith('/key')) return keyResponse
+      throw new Error(`Unexpected request: ${url}`)
+    })
     const user = userEvent.setup()
     const drawer = (open: boolean, row: Channel | null) => (
       <QueryClientProvider client={queryClient}>
-        <ChannelsProvider>
-          <ChannelMutateDrawer
-            open={open}
-            currentRow={row}
-            onOpenChange={vi.fn()}
-          />
-        </ChannelsProvider>
+        <BalanceQueryTestRouter>
+          <ChannelsProvider>
+            <ChannelMutateDrawer
+              open={open}
+              currentRow={row}
+              onOpenChange={vi.fn()}
+            />
+          </ChannelsProvider>
+        </BalanceQueryTestRouter>
       </QueryClientProvider>
     )
     const rendered = render(drawer(true, channel))
-    await screen.findByRole('textbox', { name: 'URL' })
+    await screen.findByRole('textbox', { name: 'Name *' })
     await user.click(screen.getByRole('button', { name: 'Reveal key' }))
     await waitFor(() =>
       expect(reveal).toHaveBeenCalledWith(
@@ -148,19 +160,15 @@ test.each([
     if (destination === 'another channel') nextChannel = otherChannel
     rendered.rerender(drawer(true, nextChannel))
     if (!nextChannel) {
-      const type = screen.getByPlaceholderText('Search channel type...')
-      await user.clear(type)
-      await user.type(type, String(CHANNEL_TYPE_NEW_API))
-      await user.keyboard('{Enter}')
-      await user.click(
-        screen.getByRole('button', {
-          name: /^Advanced Settings Request overrides/,
-        })
-      )
+      await user.click(await screen.findByRole('option', { name: /^New API / }))
+      await user.click(screen.getByRole('tab', { name: /^Other Settings/ }))
       await user.click(
         screen.getByRole('combobox', { name: 'Balance Query Mode' })
       )
       await user.click(screen.getByRole('option', { name: 'Custom' }))
+    }
+    if (nextChannel) {
+      await user.click(screen.getByRole('tab', { name: /^Other Settings/ }))
     }
     const url = await screen.findByRole('textbox', { name: 'URL' })
     let resolveNewerReveal: (() => void) | undefined
@@ -169,9 +177,17 @@ test.each([
       const newerReveal = new Promise<typeof response>((resolve) => {
         resolveNewerReveal = () => resolve(response)
       })
-      reveal.mockReturnValueOnce(newerReveal)
+      keyResponse = newerReveal
+      await user.click(
+        screen.getByRole('tab', { name: /^Connection & Models/ })
+      )
       await user.click(screen.getByRole('button', { name: 'Reveal key' }))
-      await waitFor(() => expect(reveal).toHaveBeenCalledTimes(2))
+      await waitFor(() =>
+        expect(
+          reveal.mock.calls.filter(([url]) => String(url).endsWith('/key'))
+        ).toHaveLength(2)
+      )
+      await user.click(screen.getByRole('tab', { name: /^Other Settings/ }))
     }
     await act(async () => {
       resolveReveal({
@@ -196,6 +212,11 @@ test.each([
     expect(JSON.parse(headers.value || '{}')).toEqual(
       nextChannel ? { Authorization: '[REDACTED]' } : {}
     )
+    if (nextChannel) {
+      await user.click(
+        screen.getByRole('tab', { name: /^Connection & Models/ })
+      )
+    }
     if (resolveNewerReveal) {
       expect(screen.getByRole('button', { name: 'Reveal key' })).toBeDisabled()
       await act(async () => resolveNewerReveal?.())

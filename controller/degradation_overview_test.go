@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -141,7 +142,7 @@ func TestDegradationOverviewUsesConfiguredChannelName(t *testing.T) {
 func TestDegradationOverviewRespectsChannelReadPermission(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	setupDegradationOverviewTest(t,
-		`[{"channel_id":98004,"models":["m1"],"bindings":[{"model_name":"m1","enabled":true,"reasoning_effort":"high"}]}]`,
+		`[{"channel_id":98004,"models":["m1"],"bindings":[{"model_name":"m1","enabled":true,"reasoning_effort":"high","protocol":"anthropic"}]}]`,
 		`[{"id":"p1","name":"Probe"}]`,
 	)
 	previousMaster, previousRedis := common.IsMasterNode, common.RedisEnabled
@@ -205,11 +206,13 @@ func TestDegradationOverviewRespectsChannelReadPermission(t *testing.T) {
 				assert.Equal(t, int64(1), item.TotalExecutions)
 				if test.wantDetails {
 					assert.Equal(t, "high", item.ReasoningEffort)
+					assert.Equal(t, "anthropic", item.Protocol)
 					assert.Equal(t, "high", item.LatestSnapshot.ReasoningEffort)
 					assert.Equal(t, 120, item.LatestSnapshot.ReasoningTokens)
 					assert.Equal(t, "private diagnostic", item.LatestSnapshot.Detail)
 				} else {
 					assert.Empty(t, item.ReasoningEffort)
+					assert.Empty(t, item.Protocol)
 					assert.Empty(t, item.LatestSnapshot.ReasoningEffort)
 					assert.Zero(t, item.LatestSnapshot.ReasoningTokens)
 					assert.Empty(t, item.LatestSnapshot.Detail)
@@ -262,4 +265,245 @@ func TestDegradationOverviewExcludesInactiveChannelsAndRetainsHistory(t *testing
 			}
 		})
 	}
+}
+
+func TestDegradationOverviewSixtySlotsAndLogQuery(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	setupDegradationOverviewTest(t,
+		`[{"channel_id":98006,"models":["m1"]}]`,
+		`[{"id":"p1","name":"Probe 1"}]`,
+	)
+	require.NoError(t, model.DB.Create(&model.Channel{Id: 98006, Name: "test-60", Models: "m1", Status: common.ChannelStatusEnabled}).Error)
+
+	now := time.Now()
+	log1 := &model.DegradationCheckLog{
+		ChannelId: 98006, ModelName: "m1", ProbeId: "p1", Status: model.DegradationStatusPassed,
+		LatencyMs: 120, TokenCount: 50, ReasoningTokens: 20, Detail: "run 1 passed", CreatedAt: now.Add(-3 * time.Minute),
+	}
+	log2 := &model.DegradationCheckLog{
+		ChannelId: 98006, ModelName: "m1", ProbeId: "p1", Status: model.DegradationStatusMismatched,
+		LatencyMs: 250, TokenCount: 60, ReasoningTokens: 25, Detail: "run 2 mismatch", CreatedAt: now.Add(-2 * time.Minute),
+	}
+	log3 := &model.DegradationCheckLog{
+		ChannelId: 98006, ModelName: "m1", ProbeId: "p1", Status: model.DegradationStatusError,
+		LatencyMs: 500, TokenCount: 10, ReasoningTokens: 0, Detail: "run 3 error", CreatedAt: now.Add(-1 * time.Minute),
+	}
+	require.NoError(t, model.RecordDegradationLog(log1))
+	require.NoError(t, model.RecordDegradationLog(log2))
+	require.NoError(t, model.RecordDegradationLog(log3))
+
+	overview := getDegradationOverviewForTest(t)
+	require.Len(t, overview.Channels, 1)
+	require.Len(t, overview.Channels[0].Models, 1)
+	m := overview.Channels[0].Models[0]
+	require.Len(t, m.Probes, 1)
+	p := m.Probes[0]
+
+	// Must have exactly 60 slots (DegradationTimelineSlots)
+	require.Len(t, p.Slots, DegradationTimelineSlots)
+
+	// Since only 3 runs exist, the first 57 slots must be empty (Status = 0)
+	for i := 0; i < DegradationTimelineSlots-3; i++ {
+		assert.Equal(t, 0, p.Slots[i].Status)
+		assert.Zero(t, p.Slots[i].ID)
+	}
+
+	// The last 3 slots must be the 3 runs in chronological order (oldest to newest)
+	s1 := p.Slots[DegradationTimelineSlots-3]
+	s2 := p.Slots[DegradationTimelineSlots-2]
+	s3 := p.Slots[DegradationTimelineSlots-1]
+	assert.Equal(t, log1.ID, s1.ID)
+	assert.Equal(t, model.DegradationStatusPassed, s1.Status)
+	assert.Equal(t, log2.ID, s2.ID)
+	assert.Equal(t, model.DegradationStatusMismatched, s2.Status)
+	assert.Equal(t, log3.ID, s3.ID)
+	assert.Equal(t, model.DegradationStatusError, s3.Status)
+
+	// Admin with ChannelRead permission (or Root user) can read details
+	wRoot := httptest.NewRecorder()
+	cRoot, _ := gin.CreateTestContext(wRoot)
+	cRoot.Request = httptest.NewRequest(http.MethodGet, "/api/degradation/overview", nil)
+	cRoot.Set("role", common.RoleRootUser)
+	GetDegradationOverview(cRoot)
+	require.Equal(t, http.StatusOK, wRoot.Code)
+	var rootResp struct {
+		Success bool                        `json:"success"`
+		Data    DegradationOverviewResponse `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(wRoot.Body.Bytes(), &rootResp))
+	require.True(t, rootResp.Success)
+	pRoot := rootResp.Data.Channels[0].Models[0].Probes[0]
+
+	s1Root := pRoot.Slots[DegradationTimelineSlots-3]
+	s2Root := pRoot.Slots[DegradationTimelineSlots-2]
+	s3Root := pRoot.Slots[DegradationTimelineSlots-1]
+
+	assert.Equal(t, log1.ID, s1Root.ID)
+	assert.Equal(t, model.DegradationStatusPassed, s1Root.Status)
+	assert.Equal(t, 120, s1Root.LatencyMs)
+	assert.Equal(t, "run 1 passed", s1Root.Detail)
+	assert.Equal(t, 20, s1Root.ReasoningTokens)
+
+	assert.Equal(t, log2.ID, s2Root.ID)
+	assert.Equal(t, model.DegradationStatusMismatched, s2Root.Status)
+	assert.Equal(t, 250, s2Root.LatencyMs)
+	assert.Equal(t, "run 2 mismatch", s2Root.Detail)
+	assert.Equal(t, 25, s2Root.ReasoningTokens)
+
+	assert.Equal(t, log3.ID, s3Root.ID)
+	assert.Equal(t, model.DegradationStatusError, s3Root.Status)
+	assert.Equal(t, 500, s3Root.LatencyMs)
+	assert.Equal(t, "run 3 error", s3Root.Detail)
+	assert.Equal(t, 0, s3Root.ReasoningTokens)
+
+	// Regular user without permission has details desensitized
+	wUser := httptest.NewRecorder()
+	cUser, _ := gin.CreateTestContext(wUser)
+	cUser.Request = httptest.NewRequest(http.MethodGet, "/api/degradation/overview", nil)
+	cUser.Set("role", common.RoleCommonUser)
+	GetDegradationOverview(cUser)
+	require.Equal(t, http.StatusOK, wUser.Code)
+	var userResp struct {
+		Success bool                        `json:"success"`
+		Data    DegradationOverviewResponse `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(wUser.Body.Bytes(), &userResp))
+	pUser := userResp.Data.Channels[0].Models[0].Probes[0]
+	s1User := pUser.Slots[DegradationTimelineSlots-3]
+	assert.Zero(t, s1User.ID)
+	assert.Equal(t, "", s1User.Detail)
+	assert.Equal(t, 0, s1User.ReasoningTokens)
+
+	// Test GetDegradationLogs with log_id query param
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/degradation/logs?log_id=%d", log2.ID), nil)
+	GetDegradationLogs(c)
+	require.Equal(t, http.StatusOK, w.Code)
+	var logResp struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Items []*model.DegradationCheckLog `json:"items"`
+			Total int                          `json:"total"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(w.Body.Bytes(), &logResp))
+	require.True(t, logResp.Success)
+	assert.Equal(t, 1, logResp.Data.Total)
+	require.Len(t, logResp.Data.Items, 1)
+	assert.Equal(t, log2.ID, logResp.Data.Items[0].ID)
+	assert.Equal(t, "run 2 mismatch", logResp.Data.Items[0].Detail)
+
+	// Log query with log_id must respect channel_id and model_name filters when supplied
+	wMismatchedCh := httptest.NewRecorder()
+	cMismatchedCh, _ := gin.CreateTestContext(wMismatchedCh)
+	cMismatchedCh.Request = httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/degradation/logs?log_id=%d&channel_id=99999", log2.ID), nil)
+	GetDegradationLogs(cMismatchedCh)
+	require.Equal(t, http.StatusOK, wMismatchedCh.Code)
+	var logRespMismatchedCh struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Items []*model.DegradationCheckLog `json:"items"`
+			Total int                          `json:"total"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(wMismatchedCh.Body.Bytes(), &logRespMismatchedCh))
+	assert.Equal(t, 0, logRespMismatchedCh.Data.Total)
+	assert.Empty(t, logRespMismatchedCh.Data.Items)
+
+	wMismatchedModel := httptest.NewRecorder()
+	cMismatchedModel, _ := gin.CreateTestContext(wMismatchedModel)
+	cMismatchedModel.Request = httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/degradation/logs?log_id=%d&model_name=non-existent-model", log2.ID), nil)
+	GetDegradationLogs(cMismatchedModel)
+	require.Equal(t, http.StatusOK, wMismatchedModel.Code)
+	var logRespMismatchedModel struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Items []*model.DegradationCheckLog `json:"items"`
+			Total int                          `json:"total"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(wMismatchedModel.Body.Bytes(), &logRespMismatchedModel))
+	assert.Equal(t, 0, logRespMismatchedModel.Data.Total)
+	assert.Empty(t, logRespMismatchedModel.Data.Items)
+
+	wMismatchedStatus := httptest.NewRecorder()
+	cMismatchedStatus, _ := gin.CreateTestContext(wMismatchedStatus)
+	cMismatchedStatus.Request = httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/degradation/logs?log_id=%d&status=%d", log2.ID, model.DegradationStatusPassed), nil)
+	GetDegradationLogs(cMismatchedStatus)
+	require.Equal(t, http.StatusOK, wMismatchedStatus.Code)
+	var logRespMismatchedStatus struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Items []*model.DegradationCheckLog `json:"items"`
+			Total int                          `json:"total"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(wMismatchedStatus.Body.Bytes(), &logRespMismatchedStatus))
+	assert.Equal(t, 0, logRespMismatchedStatus.Data.Total)
+	assert.Empty(t, logRespMismatchedStatus.Data.Items)
+}
+
+func TestDegradationOverviewModelStatsStayConsistentWithHistoricalSlots(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	setupDegradationOverviewTest(t,
+		`[{"channel_id":98007,"models":["m1","m2"]}]`,
+		`[{"id":"p1","name":"Probe 1"},{"id":"p2","name":"Probe 2"}]`,
+	)
+	require.NoError(t, model.DB.Create(&model.Channel{Id: 98007, Name: "test-historical", Models: "m1,m2", Status: common.ChannelStatusEnabled}).Error)
+
+	now := time.Now()
+	require.NoError(t, model.RecordDegradationLog(&model.DegradationCheckLog{
+		ChannelId: 98007, ModelName: "m1", ProbeId: "p1", Status: model.DegradationStatusPassed,
+		LatencyMs: 200, CreatedAt: now.Add(-30 * time.Hour),
+	}))
+	require.NoError(t, model.RecordDegradationLog(&model.DegradationCheckLog{
+		ChannelId: 98007, ModelName: "m1", ProbeId: "p2", Status: model.DegradationStatusMismatched,
+		LatencyMs: 400, CreatedAt: now.Add(-26 * time.Hour),
+	}))
+	require.NoError(t, model.RecordDegradationLog(&model.DegradationCheckLog{
+		ChannelId: 98007, ModelName: "m2", ProbeId: "p1", Status: model.DegradationStatusError,
+		LatencyMs: 600, CreatedAt: now.Add(-28 * time.Hour),
+	}))
+
+	overview := getDegradationOverviewForTest(t)
+	assert.Equal(t, 3, overview.Stats.TotalExecutions)
+	assert.InDelta(t, 33.333, overview.Stats.PassRate, 0.01)
+	assert.Equal(t, 1, overview.Stats.MismatchCount)
+	assert.Equal(t, 1, overview.Stats.ErrorCount)
+	require.Len(t, overview.Channels, 1)
+	require.Len(t, overview.Channels[0].Models, 2)
+	m := overview.Channels[0].Models[0]
+	assert.Equal(t, int64(2), m.TotalExecutions)
+	assert.Equal(t, 50.0, m.PassRate)
+	assert.Equal(t, 300, m.AvgLatencyMs)
+	require.Len(t, m.Probes, 2)
+	assert.Equal(t, int64(1), m.Probes[0].TotalExecutions)
+	assert.Equal(t, 100.0, m.Probes[0].PassRate)
+	assert.Equal(t, int64(1), m.Probes[1].TotalExecutions)
+	assert.Equal(t, 0.0, m.Probes[1].PassRate)
+
+	// Once a within-24h execution exists on m1/p1, both global 24h stats and m1's
+	// stats strictly use the 24h window without mixing in >24h rows from p2 or m2.
+	require.NoError(t, model.RecordDegradationLog(&model.DegradationCheckLog{
+		ChannelId: 98007, ModelName: "m1", ProbeId: "p1", Status: model.DegradationStatusPassed,
+		LatencyMs: 100, CreatedAt: now.Add(-1 * time.Hour),
+	}))
+	overview = getDegradationOverviewForTest(t)
+	assert.Equal(t, 1, overview.Stats.TotalExecutions)
+	assert.Equal(t, 100.0, overview.Stats.PassRate)
+	assert.Equal(t, 0, overview.Stats.MismatchCount)
+	assert.Equal(t, 0, overview.Stats.ErrorCount)
+	m = overview.Channels[0].Models[0]
+	assert.Equal(t, int64(1), m.TotalExecutions)
+	assert.Equal(t, 100.0, m.PassRate)
+	assert.Equal(t, 100, m.AvgLatencyMs)
+	assert.Equal(t, int64(1), m.Probes[0].TotalExecutions)
+	assert.Equal(t, 100.0, m.Probes[0].PassRate)
+	assert.Equal(t, int64(0), m.Probes[1].TotalExecutions)
+
+	m2 := overview.Channels[0].Models[1]
+	assert.Equal(t, int64(0), m2.TotalExecutions)
+	assert.Equal(t, 100.0, m2.PassRate)
+	assert.Equal(t, int64(0), m2.Probes[0].TotalExecutions)
 }

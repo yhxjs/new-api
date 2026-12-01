@@ -16,12 +16,15 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { QueryClient } from '@tanstack/react-query'
 import { beforeEach, describe, expect, test, vi } from 'vitest'
 
 import { Route } from '../../../routes/model-status'
 
+const queryClient = new QueryClient()
+
 const mocks = vi.hoisted(() => ({
-  getFreshModuleAccess: vi.fn(),
+  getModuleAccessForGuard: vi.fn(),
   getState: vi.fn(),
   redirect: vi.fn((options: Record<string, unknown>) =>
     Object.assign(new Error('redirect'), { options })
@@ -38,14 +41,17 @@ vi.mock('../index', () => ({
 }))
 
 vi.mock('@/lib/nav-modules', () => ({
-  getFreshModuleAccess: mocks.getFreshModuleAccess,
+  getModuleAccessForGuard: mocks.getModuleAccessForGuard,
 }))
 
 vi.mock('@/stores/auth-store', () => ({
   useAuthStore: { getState: mocks.getState },
 }))
 
-type BeforeLoad = (args: { location: { href: string } }) => Promise<unknown>
+type BeforeLoad = (args: {
+  context: { queryClient: QueryClient }
+  location: { href: string }
+}) => Promise<unknown>
 
 function getBeforeLoad(): BeforeLoad {
   return (
@@ -57,33 +63,39 @@ function getBeforeLoad(): BeforeLoad {
 
 describe('model status route access', () => {
   beforeEach(() => {
-    mocks.getFreshModuleAccess.mockReset()
+    mocks.getModuleAccessForGuard.mockReset()
     mocks.getState.mockReset()
     mocks.redirect.mockClear()
   })
 
   test('redirects to home when the page is disabled', async () => {
-    mocks.getFreshModuleAccess.mockResolvedValue({
+    mocks.getModuleAccessForGuard.mockResolvedValue({
       enabled: false,
       requireAuth: true,
     })
 
     await expect(
-      getBeforeLoad()({ location: { href: '/model-status' } })
+      getBeforeLoad()({
+        context: { queryClient },
+        location: { href: '/model-status' },
+      })
     ).rejects.toThrow('redirect')
     expect(mocks.redirect).toHaveBeenCalledWith({ to: '/' })
     expect(mocks.getState).not.toHaveBeenCalled()
   })
 
   test('always redirects unauthenticated visitors to sign in', async () => {
-    mocks.getFreshModuleAccess.mockResolvedValue({
+    mocks.getModuleAccessForGuard.mockResolvedValue({
       enabled: true,
       requireAuth: false,
     })
     mocks.getState.mockReturnValue({ auth: { user: null } })
 
     await expect(
-      getBeforeLoad()({ location: { href: '/model-status?group=vip' } })
+      getBeforeLoad()({
+        context: { queryClient },
+        location: { href: '/model-status?group=vip' },
+      })
     ).rejects.toThrow('redirect')
     expect(mocks.redirect).toHaveBeenCalledWith({
       to: '/sign-in',
@@ -92,16 +104,22 @@ describe('model status route access', () => {
   })
 
   test('allows authenticated users when the page is enabled', async () => {
-    mocks.getFreshModuleAccess.mockResolvedValue({
+    mocks.getModuleAccessForGuard.mockResolvedValue({
       enabled: true,
       requireAuth: false,
     })
     mocks.getState.mockReturnValue({ auth: { user: { id: 1 } } })
 
     await expect(
-      getBeforeLoad()({ location: { href: '/model-status' } })
+      getBeforeLoad()({
+        context: { queryClient },
+        location: { href: '/model-status' },
+      })
     ).resolves.toBeUndefined()
-    expect(mocks.getFreshModuleAccess).toHaveBeenCalledWith('modelStatus')
+    expect(mocks.getModuleAccessForGuard).toHaveBeenCalledWith(
+      queryClient,
+      'modelStatus'
+    )
     expect(mocks.redirect).not.toHaveBeenCalled()
   })
 })

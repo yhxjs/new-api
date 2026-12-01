@@ -57,8 +57,11 @@ import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import { getChannel } from '@/features/channels/api'
 import { channelsQueryKeys } from '@/features/channels/lib/channel-actions'
+import {
+  triggerDegradationRun,
+  triggerDegradationTargetRun,
+} from '@/features/degradation-check/api'
 import { localizeDegradationMessage } from '@/features/degradation-check/lib/degradation-messages'
-import { api } from '@/lib/api'
 
 import {
   SettingsControlGroup,
@@ -94,6 +97,7 @@ export type ModelProbeBinding = {
   probe_ids?: string[]
   reasoning_effort?: string
   thinking_budget?: number
+  protocol?: string
 }
 
 export type DetectionTarget = {
@@ -363,13 +367,13 @@ export function DegradationCheckSection(props: DegradationCheckSectionProps) {
   const handleRunAllNow = async () => {
     try {
       setRunningAll(true)
-      const res = await api.post('/api/degradation/run')
-      if (res.data?.success) {
+      const res = await triggerDegradationRun()
+      if (res?.success) {
         toast.success(t('Degradation check triggered successfully'))
       } else {
         toast.error(
           localizeDegradationMessage(
-            res.data?.message,
+            res?.message,
             t('Failed to trigger check')
           )
         )
@@ -386,16 +390,13 @@ export function DegradationCheckSection(props: DegradationCheckSectionProps) {
     const key = `${channelId}-${modelName}`
     try {
       setTestingModelKey(key)
-      const res = await api.post('/api/degradation/run-target', {
-        channel_id: channelId,
-        model_name: modelName,
-      })
-      if (res.data?.success) {
+      const res = await triggerDegradationTargetRun(channelId, modelName)
+      if (res?.success) {
         toast.success(t('Target probe queued successfully'))
       } else {
         toast.error(
           localizeDegradationMessage(
-            res.data?.message,
+            res?.message,
             t('Failed to test target')
           )
         )
@@ -932,6 +933,11 @@ export function DegradationCheckSection(props: DegradationCheckSectionProps) {
                                     🧠 {reasoningEffort}
                                   </span>
                                 )}
+                                {binding?.protocol && (
+                                  <span className='rounded-full bg-blue-500/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-blue-600 uppercase dark:text-blue-400'>
+                                    {binding.protocol}
+                                  </span>
+                                )}
                                 <span className='text-muted-foreground text-[11px]'>
                                   {isEnabled ? t('Enabled') : t('Paused')}
                                 </span>
@@ -1119,6 +1125,10 @@ function ProbeEditForm(props: {
       .split(matchRule === 'regex' ? /\r?\n/ : ',')
       .map((k) => k.trim())
       .filter(Boolean)
+    if (kwList.length === 0) {
+      toast.error(t('Probe must include at least one expected keyword'))
+      return
+    }
     const exList = excludeWords
       .split(',')
       .map((k) => k.trim())
@@ -1271,7 +1281,12 @@ function ProbeEditForm(props: {
             type='number'
             value={maxTokens}
             onChange={(e) =>
-              setMaxTokens(Math.max(1, Math.floor(Number(e.target.value) || 1)))
+              setMaxTokens(
+                Math.min(
+                  1024,
+                  Math.max(1, Math.floor(Number(e.target.value) || 1))
+                )
+              )
             }
             className='mt-1 text-xs'
             min={1}

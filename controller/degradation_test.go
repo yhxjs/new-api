@@ -3,13 +3,13 @@ package controller
 import (
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting/degradation_setting"
+	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -47,7 +47,109 @@ func TestApplyProbeReasoningParams(t *testing.T) {
 	}
 }
 
-func uintPtr(v uint) *uint { return &v }
+func TestApplyClaudeAndGeminiProbeReasoningParams(t *testing.T) {
+	// Claude reasoning params: off disables thinking and strips suffix
+	claudeReq := &dto.ClaudeRequest{Model: "claude-sonnet-4-thinking", MaxTokens: uintPtr(256)}
+	require.NoError(t, applyClaudeProbeReasoningParams(claudeReq, &degradation_setting.ModelProbeBinding{ReasoningEffort: "off"}, 256))
+	assert.Equal(t, "claude-sonnet-4", claudeReq.Model)
+	require.NotNil(t, claudeReq.Thinking)
+	assert.Equal(t, "disabled", claudeReq.Thinking.Type)
+
+	// Claude preset reasoning effort
+	claudeReq2 := &dto.ClaudeRequest{Model: "claude-sonnet-4", MaxTokens: uintPtr(256), Temperature: float64Ptr(0.7)}
+	require.NoError(t, applyClaudeProbeReasoningParams(claudeReq2, &degradation_setting.ModelProbeBinding{ReasoningEffort: "medium"}, 256))
+	assert.NotNil(t, claudeReq2.Thinking)
+	assert.Equal(t, "enabled", claudeReq2.Thinking.Type)
+	assert.Equal(t, 2048, *claudeReq2.Thinking.BudgetTokens)
+	assert.Equal(t, uint(256+2048), *claudeReq2.MaxTokens)
+	assert.Equal(t, float64Ptr(1.0), claudeReq2.Temperature)
+
+	// Claude custom budget below 1024 is rejected consistently with OpenAI protocol
+	claudeReq3 := &dto.ClaudeRequest{Model: "claude-sonnet-4", MaxTokens: uintPtr(256), Temperature: float64Ptr(0.0)}
+	require.ErrorContains(t, applyClaudeProbeReasoningParams(claudeReq3, &degradation_setting.ModelProbeBinding{ReasoningEffort: "custom", ThinkingBudget: 500}, 256), "at least 1024")
+
+	// Claude adaptive-only models (claude-opus-4-7/4-8) use adaptive thinking + output_config
+	claudeAdaptive := &dto.ClaudeRequest{Model: "claude-opus-4-7-high", MaxTokens: uintPtr(256), Temperature: float64Ptr(0.5)}
+	require.NoError(t, applyClaudeProbeReasoningParams(claudeAdaptive, &degradation_setting.ModelProbeBinding{ReasoningEffort: "low"}, 256))
+	assert.Equal(t, "claude-opus-4-7", claudeAdaptive.Model)
+	require.NotNil(t, claudeAdaptive.Thinking)
+	assert.Equal(t, "adaptive", claudeAdaptive.Thinking.Type)
+	assert.Equal(t, "summarized", claudeAdaptive.Thinking.Display)
+	assert.Nil(t, claudeAdaptive.Thinking.BudgetTokens)
+	assert.JSONEq(t, `{"effort":"low"}`, string(claudeAdaptive.OutputConfig))
+	assert.Equal(t, uint(256+1024), *claudeAdaptive.MaxTokens)
+	assert.Nil(t, claudeAdaptive.Temperature)
+
+	// Gemini reasoning params: off sets budget 0 on flash and rejects 2.5-pro / gemini-3
+	geminiModel := "gemini-2.5-flash-nothinking"
+	geminiReq := &dto.GeminiChatRequest{GenerationConfig: dto.GeminiChatGenerationConfig{MaxOutputTokens: uintPtr(256)}}
+	require.NoError(t, applyGeminiProbeReasoningParams(geminiReq, &geminiModel, &degradation_setting.ModelProbeBinding{ReasoningEffort: "off"}, 256))
+	assert.Equal(t, "gemini-2.5-flash", geminiModel)
+	assert.NotNil(t, geminiReq.GenerationConfig.ThinkingConfig)
+	assert.Equal(t, 0, *geminiReq.GenerationConfig.ThinkingConfig.ThinkingBudget)
+
+	proModel := "gemini-2.5-pro"
+	require.ErrorContains(t, applyGeminiProbeReasoningParams(&dto.GeminiChatRequest{}, &proModel, &degradation_setting.ModelProbeBinding{ReasoningEffort: "off"}, 256), "cannot disable thinking")
+
+	gemini25Flash := "gemini-2.5-flash"
+	geminiReq2 := &dto.GeminiChatRequest{GenerationConfig: dto.GeminiChatGenerationConfig{MaxOutputTokens: uintPtr(256)}}
+	require.NoError(t, applyGeminiProbeReasoningParams(geminiReq2, &gemini25Flash, &degradation_setting.ModelProbeBinding{ReasoningEffort: "low"}, 256))
+	assert.NotNil(t, geminiReq2.GenerationConfig.ThinkingConfig)
+	assert.Equal(t, 1024, *geminiReq2.GenerationConfig.ThinkingConfig.ThinkingBudget)
+	assert.Equal(t, uint(256+1024), *geminiReq2.GenerationConfig.MaxOutputTokens)
+
+	// Gemini 3 uses thinking_level instead of thinking_budget
+	gemini3Model := "gemini-3-flash-preview"
+	geminiReq3 := &dto.GeminiChatRequest{GenerationConfig: dto.GeminiChatGenerationConfig{MaxOutputTokens: uintPtr(256)}}
+	require.NoError(t, applyGeminiProbeReasoningParams(geminiReq3, &gemini3Model, &degradation_setting.ModelProbeBinding{ReasoningEffort: "high"}, 256))
+	require.NotNil(t, geminiReq3.GenerationConfig.ThinkingConfig)
+	assert.Equal(t, "high", geminiReq3.GenerationConfig.ThinkingConfig.ThinkingLevel)
+	assert.Nil(t, geminiReq3.GenerationConfig.ThinkingConfig.ThinkingBudget)
+	assert.Equal(t, uint(256+4096), *geminiReq3.GenerationConfig.MaxOutputTokens)
+
+	// Default (inherited) reasoning effort adapts Claude and Gemini model suffixes
+	claudeDefaultThinking := &dto.ClaudeRequest{Model: "claude-sonnet-4-thinking", MaxTokens: uintPtr(256), Temperature: float64Ptr(0.0)}
+	require.NoError(t, applyClaudeProbeReasoningParams(claudeDefaultThinking, nil, 256))
+	assert.Equal(t, "claude-sonnet-4", claudeDefaultThinking.Model)
+	require.NotNil(t, claudeDefaultThinking.Thinking)
+	assert.Equal(t, "enabled", claudeDefaultThinking.Thinking.Type)
+	assert.Equal(t, uint(256+2048), *claudeDefaultThinking.MaxTokens)
+	assert.Equal(t, float64Ptr(1.0), claudeDefaultThinking.Temperature)
+
+	claudeDefaultEffort := &dto.ClaudeRequest{Model: "claude-opus-4-7-high", MaxTokens: uintPtr(256), Temperature: float64Ptr(0.0)}
+	require.NoError(t, applyClaudeProbeReasoningParams(claudeDefaultEffort, &degradation_setting.ModelProbeBinding{}, 256))
+	assert.Equal(t, "claude-opus-4-7", claudeDefaultEffort.Model)
+	require.NotNil(t, claudeDefaultEffort.Thinking)
+	assert.Equal(t, "adaptive", claudeDefaultEffort.Thinking.Type)
+	assert.JSONEq(t, `{"effort":"high"}`, string(claudeDefaultEffort.OutputConfig))
+
+	geminiSettings := model_setting.GetGeminiSettings()
+	oldGeminiThinking := geminiSettings.ThinkingAdapterEnabled
+	geminiSettings.ThinkingAdapterEnabled = true
+	t.Cleanup(func() { geminiSettings.ThinkingAdapterEnabled = oldGeminiThinking })
+
+	geminiDefaultSuffix := "gemini-3-flash-preview-low"
+	geminiReqDefault := &dto.GeminiChatRequest{GenerationConfig: dto.GeminiChatGenerationConfig{MaxOutputTokens: uintPtr(256), Temperature: float64Ptr(0.0)}}
+	require.NoError(t, applyGeminiProbeReasoningParams(geminiReqDefault, &geminiDefaultSuffix, nil, 256))
+	assert.Equal(t, "gemini-3-flash-preview", geminiDefaultSuffix)
+	require.NotNil(t, geminiReqDefault.GenerationConfig.ThinkingConfig)
+	assert.Equal(t, "low", geminiReqDefault.GenerationConfig.ThinkingConfig.ThinkingLevel)
+	assert.Equal(t, uint(256+1024), *geminiReqDefault.GenerationConfig.MaxOutputTokens)
+
+	// Oversized -thinking-<budget> suffix is ignored rather than overflowing MaxOutputTokens
+	oversizedSuffixModel := "gemini-2.5-flash-thinking-999999999"
+	oversizedReq := &dto.GeminiChatRequest{GenerationConfig: dto.GeminiChatGenerationConfig{MaxOutputTokens: uintPtr(256)}}
+	require.NoError(t, applyGeminiProbeReasoningParams(oversizedReq, &oversizedSuffixModel, nil, 256))
+	assert.Nil(t, oversizedReq.GenerationConfig.ThinkingConfig)
+	assert.Equal(t, uint(256), *oversizedReq.GenerationConfig.MaxOutputTokens)
+
+	// OpenAI-protocol Gemini reasoning with path-prefixed model name
+	prefixedGeminiOAI := &dto.GeneralOpenAIRequest{Model: "models/gemini-3-pro", MaxTokens: uintPtr(256)}
+	require.ErrorContains(t, applyProbeReasoningParams(prefixedGeminiOAI, &degradation_setting.ModelProbeBinding{ReasoningEffort: "medium"}, 256, constant.APITypeGemini), "Gemini 3 Pro supports low or high")
+}
+
+func uintPtr(v uint) *uint       { return &v }
+func float64Ptr(v float64) *float64 { return &v }
 
 func TestEvaluateProbeOutput(t *testing.T) {
 	probe := degradation_setting.ProbeConfig{
@@ -95,6 +197,83 @@ func TestEvaluateProbeOutput(t *testing.T) {
 	regexProbe.CaseSensitive = true
 	res6 := evaluateProbeOutput(resp5, regexProbe, 100)
 	assert.Equal(t, model.DegradationStatusMismatched, res6.Status)
+
+	// Case 7: Claude 原生响应格式
+	claudeResp := []byte(`{
+		"id": "msg_123",
+		"type": "message",
+		"role": "assistant",
+		"content": [{"type": "text", "text": "计算结果是 579。"}],
+		"usage": {"input_tokens": 10, "output_tokens": 25}
+	}`)
+	resClaude := evaluateProbeOutput(claudeResp, probe, 150)
+	assert.Equal(t, model.DegradationStatusPassed, resClaude.Status)
+	assert.Equal(t, 25, resClaude.TokenCount)
+
+	// Case 8: Gemini 原生响应格式
+	geminiResp := []byte(`{
+		"candidates": [{
+			"content": {
+				"parts": [{"text": "最终的计算数值是 579"}]
+			}
+		}],
+		"usageMetadata": {"candidatesTokenCount": 35, "thoughtsTokenCount": 20}
+	}`)
+	resGemini := evaluateProbeOutput(geminiResp, probe, 180)
+	assert.Equal(t, model.DegradationStatusPassed, resGemini.Status)
+	assert.Equal(t, 35, resGemini.TokenCount)
+	assert.Equal(t, 20, resGemini.ReasoningTokens)
+
+	// Case 9: Gemini 包含 thought: true 思考片段，应被过滤不污染内容
+	geminiWithThought := []byte(`{
+		"candidates": [{
+			"content": {
+				"parts": [
+					{"text": "579 思考过程中的草稿", "thought": true},
+					{"text": "回答内容不包含目标数字"}
+				]
+			}
+		}],
+		"usageMetadata": {"candidatesTokenCount": 50, "thoughtsTokenCount": 30}
+	}`)
+	resGeminiThought := evaluateProbeOutput(geminiWithThought, probe, 200)
+	assert.Equal(t, model.DegradationStatusMismatched, resGeminiThought.Status)
+	assert.Equal(t, 50, resGeminiThought.TokenCount)
+	assert.Equal(t, 30, resGeminiThought.ReasoningTokens)
+
+	// Case 10: 上游返回 HTTP 200 但携带 error 结构，应正确识别为错误而非普通答案不符
+	upstreamErrorResp := []byte(`{
+		"error": {
+			"message": "upstream rate limit exceeded",
+			"type": "requests",
+			"code": "rate_limit_exceeded"
+		}
+	}`)
+	resError := evaluateProbeOutput(upstreamErrorResp, probe, 100)
+	assert.Equal(t, model.DegradationStatusError, resError.Status)
+	assert.Equal(t, "upstream rate limit exceeded", resError.Detail)
+
+	// Case 11: 上游返回纯字符串形式 error 字段
+	upstreamStringError := []byte(`{"error": "Unauthorized access to upstream model"}`)
+	resStringError := evaluateProbeOutput(upstreamStringError, probe, 100)
+	assert.Equal(t, model.DegradationStatusError, resStringError.Status)
+	assert.Equal(t, "Unauthorized access to upstream model", resStringError.Detail)
+
+	// Case 12: 上游返回顶层 message 错误信息
+	upstreamMessageError := []byte(`{"message": "Rate limit exceeded globally"}`)
+	resMessageError := evaluateProbeOutput(upstreamMessageError, probe, 100)
+	assert.Equal(t, model.DegradationStatusError, resMessageError.Status)
+	assert.Equal(t, "Rate limit exceeded globally", resMessageError.Detail)
+
+	// Case 13: 上游包含 usage.thinking_tokens 字段
+	thinkingTokensResp := []byte(`{
+		"choices": [{"message": {"content": "579"}}],
+		"usage": {"completion_tokens": 40, "thinking_tokens": 28}
+	}`)
+	resThinking := evaluateProbeOutput(thinkingTokensResp, probe, 100)
+	assert.Equal(t, model.DegradationStatusPassed, resThinking.Status)
+	assert.Equal(t, 40, resThinking.TokenCount)
+	assert.Equal(t, 28, resThinking.ReasoningTokens)
 }
 
 func TestEvaluateProbeOutputSkipsBlankRegex(t *testing.T) {
@@ -214,49 +393,6 @@ func TestMaskedNodeNameChangesWithServerSecret(t *testing.T) {
 
 	common.CryptoSecret = "degradation-node-first-test-secret"
 	assert.Equal(t, name, maskedNodeName(98004), "nodes with the same secret must generate stable labels")
-}
-
-func TestApplySlotRow(t *testing.T) {
-	now := time.Now()
-	rows := []model.DegradationSlotRow{
-		{
-			Status:    model.DegradationStatusPassed,
-			CreatedAt: now.Add(-1 * time.Hour),
-		},
-		{
-			Status:    model.DegradationStatusMismatched,
-			CreatedAt: now.Add(-2 * time.Hour),
-		},
-		{
-			Status:    model.DegradationStatusError,
-			CreatedAt: now.Add(-5 * time.Hour),
-		},
-	}
-
-	var slots [24]int
-	for _, row := range rows {
-		applySlotRow(&slots, row.Status, row.CreatedAt, now)
-	}
-	assert.Equal(t, model.DegradationStatusPassed, slots[22])     // 1 hour ago (index 23 - 1 = 22)
-	assert.Equal(t, model.DegradationStatusMismatched, slots[21]) // 2 hours ago (index 23 - 2 = 21)
-	assert.Equal(t, model.DegradationStatusError, slots[18])      // 5 hours ago (index 23 - 5 = 18)
-	assert.Equal(t, 0, slots[0])                                  // 23 hours ago (empty)
-
-	// Within one hour the most severe outcome wins: error/timeout > mismatch.
-	var severity [24]int
-	applySlotRow(&severity, model.DegradationStatusMismatched, now.Add(-3*time.Hour), now)
-	applySlotRow(&severity, model.DegradationStatusTimeout, now.Add(-3*time.Hour), now)
-	assert.Equal(t, model.DegradationStatusTimeout, severity[20])
-
-	// A later mismatch must not downgrade an already recorded timeout.
-	applySlotRow(&severity, model.DegradationStatusMismatched, now.Add(-3*time.Hour), now)
-	assert.Equal(t, model.DegradationStatusTimeout, severity[20])
-
-	// Rows outside the 24h window are ignored.
-	var window [24]int
-	applySlotRow(&window, model.DegradationStatusError, now.Add(-25*time.Hour), now)
-	applySlotRow(&window, model.DegradationStatusError, now.Add(1*time.Hour), now)
-	assert.Equal(t, [24]int{}, window)
 }
 
 func TestApplicableProbesForBinding(t *testing.T) {

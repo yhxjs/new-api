@@ -16,6 +16,8 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+export const DEGRADATION_TIMELINE_SLOTS = 60
+
 export type DegradationOverviewStats = {
   pass_rate: number
   total_executions: number
@@ -27,12 +29,22 @@ export type DegradationOverviewStats = {
   aggregation_error: boolean
 }
 
+export type DegradationSlotItem = {
+  id?: number
+  time?: string
+  status: number
+  latency_ms?: number
+  token_count?: number
+  reasoning_tokens?: number
+  detail?: string
+}
+
 export type DegradationProbeTimeline = {
   probe_id: string
   probe_name: string
   pass_rate: number
   total_executions?: number
-  slots: number[] // 24 slots: 1=passed, 2=mismatched, 3=error, 4=timeout, 0=no_data
+  slots: (number | DegradationSlotItem)[] // 60 slots: 1=passed, 2=mismatched, 3=error, 4=timeout, 0=no_data
 }
 
 export type DegradationSnapshotItem = {
@@ -43,7 +55,6 @@ export type DegradationSnapshotItem = {
   token_count: number
   reasoning_tokens?: number
   reasoning_effort?: string
-  reasoning_time_ms?: number
   detail?: string
 }
 
@@ -51,6 +62,7 @@ export type DegradationModelItem = {
   model_name: string
   enabled: boolean
   reasoning_effort?: string
+  protocol?: string
   pass_rate: number
   total_executions?: number
   avg_latency_ms: number

@@ -16,7 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { Brain } from 'lucide-react'
+import { Brain, Network } from 'lucide-react'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
@@ -71,11 +71,20 @@ export function ModelBindingDialog(props: ModelBindingDialogProps) {
       )
     }
   )
+  const [selectedProtocol, setSelectedProtocol] = useState<string>(
+    props.initialBinding?.protocol || 'inherit'
+  )
   const [selectedReasoningEffort, setSelectedReasoningEffort] =
     useState<string>(props.initialBinding?.reasoning_effort || 'inherit')
   const [customThinkingBudget, setCustomThinkingBudget] = useState<number>(
     props.initialBinding?.thinking_budget || 2048
   )
+  const protocolOptions = [
+    { value: 'inherit', label: t('Use channel default') },
+    { value: 'openai', label: 'OpenAI (/v1/chat/completions)' },
+    { value: 'anthropic', label: 'Anthropic (/v1/messages)' },
+    { value: 'gemini', label: 'Gemini (/v1beta/models/...)' },
+  ]
   const reasoningOptions = [
     { value: 'inherit', label: t('Use model default') },
     { value: 'off', label: t('Off / No Reasoning') },
@@ -94,6 +103,7 @@ export function ModelBindingDialog(props: ModelBindingDialogProps) {
       model_name: props.modelName,
       enabled: props.initialBinding?.enabled ?? true,
       probe_ids: selectedProbeIds ?? undefined,
+      protocol: selectedProtocol === 'inherit' ? undefined : selectedProtocol,
       reasoning_effort:
         selectedReasoningEffort === 'inherit'
           ? undefined
@@ -112,6 +122,35 @@ export function ModelBindingDialog(props: ModelBindingDialogProps) {
           </DialogTitle>
         </DialogHeader>
         <div className='space-y-4 py-2 text-xs'>
+          {/* 请求协议选择 */}
+          <div className='space-y-2 rounded-xl border border-blue-500/20 bg-blue-500/5 p-3.5'>
+            <Label className='flex items-center gap-1.5 font-medium'>
+              <Network className='h-3.5 w-3.5 text-blue-600' />
+              {t('Request Protocol')}
+            </Label>
+            <Select
+              items={protocolOptions}
+              value={selectedProtocol}
+              onValueChange={(val) => val && setSelectedProtocol(val)}
+            >
+              <SelectTrigger
+                className='h-8 w-full text-xs'
+                aria-label={t('Request Protocol')}
+              >
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectGroup>
+                  {protocolOptions.map((option) => (
+                    <SelectItem key={option.value} value={option.value}>
+                      {option.label}
+                    </SelectItem>
+                  ))}
+                </SelectGroup>
+              </SelectContent>
+            </Select>
+          </div>
+
           {/* 思考等级选择 */}
           <div className='space-y-2 rounded-xl border border-purple-500/20 bg-purple-500/5 p-3.5'>
             <Label className='flex items-center gap-1.5 font-medium'>
@@ -123,7 +162,10 @@ export function ModelBindingDialog(props: ModelBindingDialogProps) {
               value={selectedReasoningEffort}
               onValueChange={(val) => val && setSelectedReasoningEffort(val)}
             >
-              <SelectTrigger className='h-8 w-full text-xs'>
+              <SelectTrigger
+                className='h-8 w-full text-xs'
+                aria-label={t('Reasoning Effort / Thinking Budget')}
+              >
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>

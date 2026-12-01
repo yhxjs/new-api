@@ -457,4 +457,27 @@ func TestValidateDegradationSettingBindings(t *testing.T) {
 		{ChannelID: 1, Bindings: []ModelProbeBinding{{ModelName: " "}}},
 	}
 	assert.Error(t, ValidateDegradationSetting(emptyModelName))
+
+	invalidProtocol := base
+	invalidProtocol.Targets = []DetectionTarget{
+		{ChannelID: 1, Bindings: []ModelProbeBinding{{ModelName: "m", Protocol: "unknown"}}},
+	}
+	assert.Error(t, ValidateDegradationSetting(invalidProtocol))
+
+	for _, p := range []string{"", "openai", "OpenAI", "anthropic", "Anthropic", "claude", "gemini", "Gemini", "default", "auto"} {
+		validProtocol := base
+		validProtocol.Targets = []DetectionTarget{
+			{ChannelID: 1, Bindings: []ModelProbeBinding{{ModelName: "m", Protocol: p}}},
+		}
+		assert.NoError(t, ValidateDegradationSetting(validProtocol))
+	}
+
+	assert.Equal(t, ProtocolOpenAI, NormalizeProtocol("openai"))
+	assert.Equal(t, ProtocolOpenAI, NormalizeProtocol("OpenAI"))
+	assert.Equal(t, ProtocolAnthropic, NormalizeProtocol("anthropic"))
+	assert.Equal(t, ProtocolAnthropic, NormalizeProtocol("claude"))
+	assert.Equal(t, ProtocolGemini, NormalizeProtocol("gemini"))
+	assert.Equal(t, ProtocolDefault, NormalizeProtocol(""))
+	assert.Equal(t, ProtocolDefault, NormalizeProtocol("auto"))
+	assert.Equal(t, ProtocolDefault, NormalizeProtocol("other"))
 }

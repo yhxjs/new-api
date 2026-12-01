@@ -1,7 +1,6 @@
 package model
 
 import (
-	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -80,40 +79,6 @@ func TestDegradationLogColumnTruncation(t *testing.T) {
 	DB.Where("channel_id = ?", 995).Delete(&DegradationCheckLog{})
 }
 
-func TestGetDegradationLatestLogsSince(t *testing.T) {
-	if DB == nil {
-		t.Skip("DB not initialized in test environment")
-	}
-
-	_ = DB.AutoMigrate(&DegradationCheckLog{})
-	base := time.Now().Add(-time.Hour)
-
-	rows := []DegradationCheckLog{
-		{ChannelId: 991, ModelName: "m1", ProbeId: "p1", ProbeName: "old", Detail: "old-run", Status: DegradationStatusPassed, CreatedAt: base},
-		{ChannelId: 991, ModelName: "m1", ProbeId: "p1", ProbeName: "mid", Detail: "mid-run", Status: DegradationStatusMismatched, CreatedAt: base.Add(time.Minute)},
-		{ChannelId: 991, ModelName: "m1", ProbeId: "p1", ProbeName: "new", Detail: "new-run", Status: DegradationStatusError, CreatedAt: base.Add(2 * time.Minute)},
-		{ChannelId: 991, ModelName: "m1", ProbeId: "p2", ProbeName: "other-probe", Detail: "p2-run", Status: DegradationStatusPassed, CreatedAt: base},
-		{ChannelId: 992, ModelName: "m2", ProbeId: "p1", ProbeName: "second-channel", Detail: "ch2-run", Status: DegradationStatusPassed, CreatedAt: base},
-		{ChannelId: 992, ModelName: "m2", ProbeId: "p1", ProbeName: "expired", Detail: "expired-run", Status: DegradationStatusError, CreatedAt: base.Add(-25 * time.Hour)},
-	}
-	require.NoError(t, DB.Create(&rows).Error)
-
-	logs, err := GetDegradationLatestLogsSince(base.Add(-time.Minute))
-	require.NoError(t, err)
-	assert.Len(t, logs, 3)
-
-	latestByKey := make(map[string]string)
-	for _, l := range logs {
-		latestByKey[fmt.Sprintf("%d|%s|%s", l.ChannelId, l.ModelName, l.ProbeId)] = l.Detail
-	}
-	assert.Equal(t, "new-run", latestByKey["991|m1|p1"])
-	assert.Equal(t, "p2-run", latestByKey["991|m1|p2"])
-	assert.Equal(t, "ch2-run", latestByKey["992|m2|p1"])
-
-	// Clean up
-	DB.Where("channel_id IN ?", []int{991, 992}).Delete(&DegradationCheckLog{})
-}
-
 func TestGetDegradationLogStatsSince(t *testing.T) {
 	if DB == nil {
 		t.Skip("DB not initialized in test environment")
@@ -173,9 +138,13 @@ func TestDegradationLogIdentityMatchingIsCaseSensitive(t *testing.T) {
 	require.NoError(t, err)
 	assert.Len(t, stats, 2)
 
-	latest, err := GetDegradationLatestLogsSince(base.Add(-time.Minute))
+	recent, err := GetDegradationRecentLogsByTarget([]DegradationTargetKey{
+		{ChannelId: 996, ModelName: "Foo", ProbeId: "P1"},
+		{ChannelId: 996, ModelName: "foo", ProbeId: "p1"},
+	}, 60)
 	require.NoError(t, err)
-	assert.Len(t, latest, 2)
+	assert.Len(t, recent[DegradationTargetKey{ChannelId: 996, ModelName: "Foo", ProbeId: "P1"}], 1)
+	assert.Len(t, recent[DegradationTargetKey{ChannelId: 996, ModelName: "foo", ProbeId: "p1"}], 1)
 
 	_, total, err := GetDegradationLogsPaged(996, "Foo", 0, 1, 10)
 	require.NoError(t, err)
@@ -187,33 +156,44 @@ func TestDegradationLogIdentityMatchingIsCaseSensitive(t *testing.T) {
 	DB.Where("channel_id = ?", 996).Delete(&DegradationCheckLog{})
 }
 
-func TestFoldDegradationSlotRowsSince(t *testing.T) {
+func TestGetDegradationRecentLogsByTargetDeduplication(t *testing.T) {
 	if DB == nil {
 		t.Skip("DB not initialized in test environment")
 	}
 
 	_ = DB.AutoMigrate(&DegradationCheckLog{})
-	base := time.Now().Add(-2 * time.Hour)
+	base := time.Now().Add(-10 * time.Minute)
 
 	rows := []DegradationCheckLog{
-		{ChannelId: 994, ModelName: "m1", ProbeId: "p1", Status: DegradationStatusPassed, CreatedAt: base},
-		{ChannelId: 994, ModelName: "m1", ProbeId: "p1", Status: DegradationStatusError, CreatedAt: base},
-		{ChannelId: 994, ModelName: "m1", ProbeId: "p1", Status: DegradationStatusTimeout, CreatedAt: base.Add(-25 * time.Hour)},
+		{ChannelId: 993, ModelName: "m1", ProbeId: "p1", Status: DegradationStatusPassed, CreatedAt: base},
+		{ChannelId: 993, ModelName: "m1", ProbeId: "p1", Status: DegradationStatusPassed, CreatedAt: base.Add(time.Minute)},
 	}
 	require.NoError(t, DB.Create(&rows).Error)
 
-	var folded []DegradationSlotRow
-	err := FoldDegradationSlotRowsSince(base.Add(-time.Minute), 1, func(row DegradationSlotRow) {
-		folded = append(folded, row)
-	})
+	targetKey := DegradationTargetKey{ChannelId: 993, ModelName: "m1", ProbeId: "p1"}
+	// Passing duplicated targetKey in targets slice
+	targetsWithDuplicates := []DegradationTargetKey{targetKey, targetKey, targetKey}
+
+	result, err := GetDegradationRecentLogsByTarget(targetsWithDuplicates, 60)
 	require.NoError(t, err)
-	assert.Len(t, folded, 2)
-	for _, row := range folded {
-		assert.Equal(t, 994, row.ChannelId)
-		assert.Equal(t, "m1", row.ModelName)
-		assert.Equal(t, "p1", row.ProbeId)
+	require.Len(t, result[targetKey], 2)
+
+	// Ensure a target with zero logs or another channel is not starved and
+	// satisfied targets are pruned from subsequent batch queries.
+	otherChannel := DegradationCheckLog{
+		ChannelId: 994, ModelName: "m2", ProbeId: "p1", Status: DegradationStatusMismatched, CreatedAt: base.Add(-time.Hour),
 	}
+	require.NoError(t, DB.Create(&otherChannel).Error)
+	multiResult, err := GetDegradationRecentLogsByTarget([]DegradationTargetKey{
+		targetKey,
+		{ChannelId: 993, ModelName: "unexecuted-model", ProbeId: "p1"},
+		{ChannelId: 994, ModelName: "m2", ProbeId: "p1"},
+	}, 1)
+	require.NoError(t, err)
+	assert.Len(t, multiResult[targetKey], 1)
+	assert.Empty(t, multiResult[DegradationTargetKey{ChannelId: 993, ModelName: "unexecuted-model", ProbeId: "p1"}])
+	assert.Len(t, multiResult[DegradationTargetKey{ChannelId: 994, ModelName: "m2", ProbeId: "p1"}], 1)
 
 	// Clean up
-	DB.Where("channel_id = ?", 994).Delete(&DegradationCheckLog{})
+	DB.Where("channel_id IN ?", []int{993, 994}).Delete(&DegradationCheckLog{})
 }

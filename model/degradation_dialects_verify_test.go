@@ -103,28 +103,18 @@ func TestDegradationCheckLogDialectVerification(t *testing.T) {
 	count, _ = statCount(DegradationStatusError)
 	assert.Equal(t, int64(0), count)
 
-	latest, err := GetDegradationLatestLogsSince(base.Add(-time.Minute))
-	require.NoError(t, err)
-	foundLatest := false
-	for _, l := range latest {
-		if l.ChannelId == 99002 && l.ModelName == "m1" && l.ProbeId == "p1" {
-			foundLatest = true
-			// 同 key 内最后写入的一行（Mismatched，400ms）
-			assert.Equal(t, DegradationStatusMismatched, l.Status)
-		}
-	}
-	assert.True(t, foundLatest)
-
 	logs, total, err := GetDegradationLogsPaged(99002, "m1", 0, 1, 10)
 	require.NoError(t, err)
 	assert.Equal(t, int64(5), total) // 含窗口外 1 行：分页不做时间过滤
 	assert.Len(t, logs, 5)
 
-	var folded []DegradationSlotRow
-	require.NoError(t, FoldDegradationSlotRowsSince(base.Add(-time.Minute), 2, func(row DegradationSlotRow) {
-		folded = append(folded, row)
-	}))
-	assert.Len(t, folded, 4) // batchSize=2 强制多轮翻页
+	recentByTarget, err := GetDegradationRecentLogsByTarget([]DegradationTargetKey{
+		{ChannelId: 99002, ModelName: "m1", ProbeId: "p1"},
+		{ChannelId: 99002, ModelName: "m1", ProbeId: "p2"},
+	}, 60)
+	require.NoError(t, err)
+	assert.Len(t, recentByTarget[DegradationTargetKey{ChannelId: 99002, ModelName: "m1", ProbeId: "p1"}], 4)
+	assert.Len(t, recentByTarget[DegradationTargetKey{ChannelId: 99002, ModelName: "m1", ProbeId: "p2"}], 1)
 
 	deleted, err := DeleteExpiredDegradationLogs(base.Add(-24 * time.Hour))
 	require.NoError(t, err)

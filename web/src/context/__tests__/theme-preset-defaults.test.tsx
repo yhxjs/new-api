@@ -20,8 +20,7 @@ import { render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, test } from 'vitest'
 
-import { removeCookie } from '@/lib/cookies'
-import { THEME_COOKIE_KEYS } from '@/lib/theme-customization'
+import { THEME_STORAGE_KEYS } from '@/lib/theme-storage'
 
 import {
   ThemeCustomizationProvider,
@@ -47,7 +46,7 @@ function renderProvider() {
 }
 
 afterEach(() => {
-  removeCookie(THEME_COOKIE_KEYS.preset)
+  localStorage.removeItem(THEME_STORAGE_KEYS.preset)
   document.body.removeAttribute('data-theme-preset')
   document.body.removeAttribute('data-theme-font')
 })
@@ -66,10 +65,10 @@ describe('theme preset defaults', () => {
     await userEvent.click(screen.getByRole('button'))
 
     expect(document.body).toHaveAttribute('data-theme-preset', 'default')
-    expect(document.body).toHaveAttribute('data-theme-font', 'sans')
+    expect(document.body).toHaveAttribute('data-theme-font', 'system')
   })
 
-  test('restores the classic preset from its cookie after a remount', async () => {
+  test('restores the classic preset from local storage after a remount', async () => {
     const firstMount = renderProvider()
     await userEvent.click(screen.getByRole('button'))
     firstMount.unmount()

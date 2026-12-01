@@ -31,6 +31,7 @@ type ModelProbeBinding struct {
 	ProbeIDs        []string `json:"probe_ids,omitempty"`
 	ReasoningEffort string   `json:"reasoning_effort,omitempty"` // "off" | "low" | "medium" | "high" | "custom"
 	ThinkingBudget  int      `json:"thinking_budget,omitempty"`
+	Protocol        string   `json:"protocol,omitempty"` // "openai" | "anthropic" | "gemini" | "" (default)
 }
 
 type DetectionTarget struct {
@@ -50,6 +51,27 @@ type DegradationSetting struct {
 	PublicMaskTopology bool              `json:"public_mask_topology"`
 	Targets            []DetectionTarget `json:"targets"`
 	Probes             []ProbeConfig     `json:"probes"`
+}
+
+const (
+	ProtocolDefault   = ""
+	ProtocolOpenAI    = "openai"
+	ProtocolAnthropic = "anthropic"
+	ProtocolGemini    = "gemini"
+)
+
+// NormalizeProtocol canonicalizes probe protocol identifiers.
+func NormalizeProtocol(protocol string) string {
+	switch strings.ToLower(strings.TrimSpace(protocol)) {
+	case "openai":
+		return ProtocolOpenAI
+	case "anthropic", "claude":
+		return ProtocolAnthropic
+	case "gemini":
+		return ProtocolGemini
+	default:
+		return ProtocolDefault
+	}
 }
 
 const (
@@ -333,6 +355,11 @@ func validateTargets(targets []DetectionTarget) error {
 			case "", "off", "low", "medium", "high", "custom":
 			default:
 				return fmt.Errorf("invalid reasoning_effort %q for model %s (must be off, low, medium, high, or custom)", b.ReasoningEffort, b.ModelName)
+			}
+			switch strings.ToLower(strings.TrimSpace(b.Protocol)) {
+			case "", "default", "auto", "openai", "anthropic", "claude", "gemini":
+			default:
+				return fmt.Errorf("invalid protocol %q for model %s (must be openai, anthropic, or gemini)", b.Protocol, b.ModelName)
 			}
 			if b.ThinkingBudget < MinThinkingBudget || b.ThinkingBudget > MaxThinkingBudget {
 				return fmt.Errorf("thinking_budget for model %s must be between %d and %d", b.ModelName, MinThinkingBudget, MaxThinkingBudget)

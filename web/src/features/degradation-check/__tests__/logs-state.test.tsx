@@ -183,3 +183,139 @@ test('keyboard users can focus, expand and collapse probe diagnostics', async ()
   expect(screen.queryByText('Expected 2 but received 3')).toBeNull()
   expect(summary).toHaveFocus()
 })
+
+test('opening dialog with targetLogId filters and expands that log, and allows resetting to all logs', async () => {
+  const user = userEvent.setup()
+  let requestedLogId: unknown
+  api.defaults.adapter = async (config) => {
+    requestedLogId = config.params?.log_id
+    return {
+      config,
+      data: {
+        success: true,
+        data: {
+          items: [
+            {
+              id: 42,
+              created_at: '2026-10-05T12:00:00Z',
+              channel_id: 1,
+              channel_name: 'Test Channel',
+              model_name: 'test-model',
+              probe_id: 'probe',
+              probe_name: 'Recorded Probe',
+              status: 2,
+              latency_ms: 320,
+              token_count: 15,
+              reasoning_tokens: 5,
+              detail: 'Mismatched response payload',
+            },
+          ],
+          total: 1,
+        },
+      },
+      headers: {},
+      status: 200,
+      statusText: 'OK',
+    }
+  }
+
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  })
+  clients.push(client)
+  render(
+    <QueryClientProvider client={client}>
+      <LogDetailsDialog
+        open
+        onOpenChange={() => undefined}
+        channelId={1}
+        modelName='test-model'
+        targetLogId={42}
+        isAdmin
+      />
+    </QueryClientProvider>
+  )
+
+  await waitFor(() => expect(requestedLogId).toBe(42))
+
+  expect(await screen.findByText('Viewing execution log #42')).toBeVisible()
+  expect(await screen.findByText('Mismatched response payload')).toBeVisible()
+
+  await user.click(screen.getByRole('button', { name: 'View all logs' }))
+  await waitFor(() => expect(requestedLogId).toBeUndefined())
+  expect(screen.queryByText('Viewing execution log #42')).toBeNull()
+})
+
+test('pagination controls navigate between pages of historical logs', async () => {
+  const user = userEvent.setup()
+  let requestedPage: number | undefined
+  api.defaults.adapter = async (config) => {
+    requestedPage = config.params?.page
+    const currentPage = requestedPage || 1
+    return {
+      config,
+      data: {
+        success: true,
+        data: {
+          items: [
+            {
+              id: currentPage * 100,
+              created_at: '2026-10-05T12:00:00Z',
+              channel_id: 1,
+              channel_name: 'Test Channel',
+              model_name: 'test-model',
+              probe_id: 'probe',
+              probe_name: `Probe on Page ${currentPage}`,
+              status: 1,
+              latency_ms: 200,
+              token_count: 20,
+              reasoning_tokens: 0,
+              detail: '',
+            },
+          ],
+          total: 45,
+        },
+      },
+      headers: {},
+      status: 200,
+      statusText: 'OK',
+    }
+  }
+
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  })
+  clients.push(client)
+  render(
+    <QueryClientProvider client={client}>
+      <LogDetailsDialog
+        open
+        onOpenChange={() => undefined}
+        channelId={1}
+        modelName='test-model'
+        isAdmin
+      />
+    </QueryClientProvider>
+  )
+
+  expect(await screen.findByText('Probe on Page 1')).toBeVisible()
+  expect(screen.getByText('Page 1 of 3')).toBeVisible()
+  expect(screen.getByText(/Total:\s*45/)).toBeVisible()
+
+  const prevButton = screen.getByRole('button', { name: 'Previous' })
+  const nextButton = screen.getByRole('button', { name: 'Next' })
+  expect(prevButton).toBeDisabled()
+  expect(nextButton).toBeEnabled()
+
+  await user.click(nextButton)
+  await waitFor(() => expect(requestedPage).toBe(2))
+  expect(await screen.findByText('Probe on Page 2')).toBeVisible()
+  expect(screen.getByText('Page 2 of 3')).toBeVisible()
+  await waitFor(() =>
+    expect(screen.getByRole('button', { name: 'Previous' })).toBeEnabled()
+  )
+
+  await user.click(screen.getByRole('button', { name: 'Previous' }))
+  await waitFor(() => expect(requestedPage).toBe(1))
+  expect(await screen.findByText('Probe on Page 1')).toBeVisible()
+})

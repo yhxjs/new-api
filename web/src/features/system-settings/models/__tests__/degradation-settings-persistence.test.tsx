@@ -800,7 +800,11 @@ describe('degradation settings persistence', () => {
       const bindingDialog = within(
         screen.getByRole('dialog', { name: 'Configure Model Probes: gpt-4o' })
       )
-      await user.click(bindingDialog.getByRole('combobox'))
+      await user.click(
+        bindingDialog.getByRole('combobox', {
+          name: 'Reasoning Effort / Thinking Budget',
+        })
+      )
       await user.click(screen.getByRole('option', { name: 'High' }))
       await user.click(bindingDialog.getByRole('button', { name: 'Save' }))
       releaseTargetWrite()
@@ -975,7 +979,11 @@ describe('degradation settings persistence', () => {
     const bindingDialog = within(
       screen.getByRole('dialog', { name: 'Configure Model Probes: gpt-4o' })
     )
-    await user.click(bindingDialog.getByRole('combobox'))
+    await user.click(
+      bindingDialog.getByRole('combobox', {
+        name: 'Reasoning Effort / Thinking Budget',
+      })
+    )
     await user.click(screen.getByRole('option', { name: 'High' }))
     await user.click(bindingDialog.getByRole('button', { name: 'Save' }))
     await user.click(screen.getByRole('button', { name: 'Add Target Channel' }))
@@ -1331,7 +1339,11 @@ describe('degradation settings persistence', () => {
     )
     expect(dialog.getByRole('checkbox', { name: 'Second probe' })).toBeChecked()
     await user.click(dialog.getByRole('checkbox', { name: 'Second probe' }))
-    await user.click(dialog.getByRole('combobox'))
+    await user.click(
+      dialog.getByRole('combobox', {
+        name: 'Reasoning Effort / Thinking Budget',
+      })
+    )
     await user.click(screen.getByRole('option', { name: 'High' }))
     await user.click(dialog.getByRole('button', { name: 'Save' }))
     await user.click(screen.getByRole('button', { name: 'Save Changes' }))
@@ -1349,6 +1361,59 @@ describe('degradation settings persistence', () => {
               enabled: true,
               probe_ids: ['comma-probe'],
               reasoning_effort: 'high',
+            },
+          ],
+        },
+      ])
+    })
+  })
+
+  test('Save Changes persists configured protocol in model bindings', async () => {
+    const user = userEvent.setup()
+    const target = {
+      channel_id: 1,
+      channel_name: 'OpenAI Primary',
+      models: ['claude-3-5-sonnet'],
+      bindings: [
+        {
+          model_name: 'claude-3-5-sonnet',
+          enabled: true,
+        },
+      ],
+    }
+    renderSettings({
+      ...defaults,
+      'degradation_setting.probes': JSON.stringify([regexProbe]),
+      'degradation_setting.targets': JSON.stringify([target]),
+    })
+    await user.click(
+      screen.getByRole('button', { name: 'Configure Probes & Reasoning' })
+    )
+    const dialog = within(
+      screen.getByRole('dialog', {
+        name: 'Configure Model Probes: claude-3-5-sonnet',
+      })
+    )
+    await user.click(
+      dialog.getByRole('combobox', { name: 'Request Protocol' })
+    )
+    await user.click(
+      screen.getByRole('option', { name: 'Anthropic (/v1/messages)' })
+    )
+    await user.click(dialog.getByRole('button', { name: 'Save' }))
+    await user.click(screen.getByRole('button', { name: 'Save Changes' }))
+
+    await waitFor(() => {
+      expect(
+        JSON.parse(String(savedOptions()['degradation_setting.targets']))
+      ).toEqual([
+        {
+          ...target,
+          bindings: [
+            {
+              model_name: 'claude-3-5-sonnet',
+              enabled: true,
+              protocol: 'anthropic',
             },
           ],
         },

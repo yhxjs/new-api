@@ -2,13 +2,14 @@ package oaichat
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/convmeta"
+	kitutil "github.com/QuantumNous/new-api/relaykit/relayconvert/kitutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/tidwall/gjson"
 )
 
 func TestOpenAIChatRequestToClaudeMessagesReasoningDisabled(t *testing.T) {
@@ -51,6 +52,25 @@ func TestOpenAIChatRequestToClaudeMessagesReasoningBudgetWithoutEnabled(t *testi
 	assert.Equal(t, 2048, *converted.Thinking.BudgetTokens)
 }
 
+func TestOpenAIChatRequestToClaudeMessagesPreservesExplicitZeroValues(t *testing.T) {
+	for _, maxTokensFields := range []string{`"max_tokens":0`, `"max_tokens":64,"max_completion_tokens":0`} {
+		t.Run(maxTokensFields, func(t *testing.T) {
+			var request dto.GeneralOpenAIRequest
+			require.NoError(t, kitutil.Unmarshal([]byte(`{"model":"claude-test",`+maxTokensFields+`,"stream":false,"temperature":0,"top_p":0,"top_k":0,"messages":[{"role":"user","content":"hello"}]}`), &request))
+			meta := &convmeta.Values{Options: &convmeta.Options{Claude: convmeta.ClaudeOptions{
+				DefaultMaxTokens: func(string) int { return 128 },
+			}}}
+
+			converted, err := OpenAIChatRequestToClaudeMessages(context.Background(), meta, request)
+
+			require.NoError(t, err)
+			payload, err := kitutil.Marshal(converted)
+			require.NoError(t, err)
+			assert.JSONEq(t, `{"model":"claude-test","max_tokens":0,"stream":false,"temperature":0,"top_p":0,"top_k":0,"messages":[{"role":"user","content":"hello"}]}`, string(payload))
+		})
+	}
+}
+
 func TestOpenAIChatRequestToClaudeMessagesAdaptiveReasoningEffort(t *testing.T) {
 	for _, tc := range []struct {
 		model, reasoning, wantType, wantEffort string
@@ -61,8 +81,8 @@ func TestOpenAIChatRequestToClaudeMessagesAdaptiveReasoningEffort(t *testing.T) 
 		{"us.anthropic.claude-opus-4-8", `{"effort":"high"}`, "adaptive", "high", nil},
 		{"claude-opus-4-6-high", `{"effort":"low"}`, "adaptive", "low", nil},
 		{"claude-opus-4-7-high", `{"enabled":false,"effort":"low"}`, "disabled", "", nil},
-		{"claude-sonnet-4", `{"effort":"low"}`, "", "", nil},
-		{"claude-sonnet-4", `{"effort":"low","max_tokens":2048}`, "enabled", "", ptr(2048)},
+		{"claude-sonnet-4", `{"effort":"low"}`, "enabled", "", kitutil.GetPointer(1024)},
+		{"claude-sonnet-4", `{"effort":"low","max_tokens":2048}`, "enabled", "", kitutil.GetPointer(2048)},
 	} {
 		t.Run(tc.model+"/"+tc.reasoning, func(t *testing.T) {
 			maxTokens := uint(4352)
@@ -78,7 +98,14 @@ func TestOpenAIChatRequestToClaudeMessagesAdaptiveReasoningEffort(t *testing.T) 
 				assert.Equal(t, tc.wantType, converted.Thinking.Type)
 				assert.Equal(t, tc.wantBudget, converted.Thinking.BudgetTokens)
 			}
-			assert.Equal(t, tc.wantEffort, gjson.GetBytes(converted.OutputConfig, "effort").String())
+			var outputConfig struct {
+				Effort string `json:"effort"`
+			}
+			if len(converted.OutputConfig) > 0 {
+				require.NoError(t, kitutil.Unmarshal(converted.OutputConfig, &outputConfig))
+			}
+			assert.Equal(t, tc.wantEffort, outputConfig.Effort)
+			assert.Equal(t, tc.model, converted.Model)
 			if tc.wantType == "adaptive" && tc.model != "claude-opus-4-6-high" {
 				assert.Equal(t, "summarized", converted.Thinking.Display)
 				assert.Nil(t, converted.Temperature)
@@ -105,10 +132,43 @@ func TestOpenAIChatRequestToClaudeMessagesReasoningDisabledPreservesSamplingRest
 	assert.Nil(t, converted.TopK)
 }
 
+func TestOpenAIChatRequestToClaudeMessagesStopSequences(t *testing.T) {
+	tests := []struct {
+		name string
+		stop any
+		want []string
+	}{
+		{name: "string", stop: "END", want: []string{"END"}},
+		{name: "empty string", stop: "", want: []string{""}},
+		{name: "string slice", stop: []string{"END", ""}, want: []string{"END", ""}},
+		{name: "mixed slice", stop: []any{"END", 1, nil, "", "STOP"}, want: []string{"END", "", "STOP"}},
+		{name: "non-string slice", stop: []any{1, nil}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			maxTokens := uint(16)
+			got, err := OpenAIChatRequestToClaudeMessages(context.Background(), nil, dto.GeneralOpenAIRequest{
+				Model:     "claude-test",
+				MaxTokens: &maxTokens,
+				Messages:  []dto.Message{{Role: "user", Content: "hello"}},
+				Stop:      tt.stop,
+			})
+			require.NoError(t, err)
+			require.NotNil(t, got)
+			if len(tt.want) == 0 {
+				assert.Empty(t, got.StopSequences)
+				return
+			}
+			assert.Equal(t, tt.want, got.StopSequences)
+		})
+	}
+}
+
 func TestOpenAIChatRequestToClaudeMessagesNormalizesToolInputSchema(t *testing.T) {
 	tests := []struct {
 		name       string
-		parameters any
+		parameters json.RawMessage
 		wantSchema map[string]any
 	}{
 		{
@@ -120,10 +180,8 @@ func TestOpenAIChatRequestToClaudeMessagesNormalizesToolInputSchema(t *testing.T
 			},
 		},
 		{
-			name: "missing type and properties",
-			parameters: map[string]any{
-				"additionalProperties": false,
-			},
+			name:       "missing type and properties",
+			parameters: json.RawMessage(`{"additionalProperties":false}`),
 			wantSchema: map[string]any{
 				"type":                 "object",
 				"properties":           map[string]any{},
@@ -131,11 +189,8 @@ func TestOpenAIChatRequestToClaudeMessagesNormalizesToolInputSchema(t *testing.T
 			},
 		},
 		{
-			name: "non-string type",
-			parameters: map[string]any{
-				"type":       123,
-				"properties": map[string]any{},
-			},
+			name:       "non-string type",
+			parameters: json.RawMessage(`{"type":123,"properties":{}}`),
 			wantSchema: map[string]any{
 				"type":       123,
 				"properties": map[string]any{},
@@ -171,7 +226,168 @@ func TestOpenAIChatRequestToClaudeMessagesNormalizesToolInputSchema(t *testing.T
 			tool, ok := tools[0].(*dto.Tool)
 			require.True(t, ok)
 			assert.Equal(t, "get_current_time", tool.Name)
-			assert.Equal(t, tt.wantSchema, tool.InputSchema)
+			wantSchema, err := kitutil.Marshal(tt.wantSchema)
+			require.NoError(t, err)
+			assert.JSONEq(t, string(wantSchema), string(tool.InputSchema))
+		})
+	}
+}
+
+func TestOpenAIChatRequestToClaudeMessagesMergesAdjacentAssistantToolCalls(t *testing.T) {
+	toolCall := func(id string) []dto.ToolCallRequest {
+		return []dto.ToolCallRequest{{
+			ID:       id,
+			Type:     "function",
+			Function: dto.FunctionRequest{Name: "lookup_" + id, Arguments: `{"q":"` + id + `"}`},
+		}}
+	}
+	assistant := func(content any, toolCalls []dto.ToolCallRequest) dto.Message {
+		message := dto.Message{Role: "assistant", Content: content}
+		if toolCalls != nil {
+			message.SetToolCalls(toolCalls)
+		}
+		return message
+	}
+
+	tests := []struct {
+		name         string
+		messages     []dto.Message
+		wantTexts    []string
+		wantToolUses []string
+	}{
+		{
+			name: "both assistants have tool calls",
+			messages: []dto.Message{
+				{Role: "user", Content: "Look up a and b."},
+				assistant("", toolCall("call_a")),
+				assistant("", toolCall("call_b")),
+				{Role: "tool", ToolCallId: "call_a", Content: "result a"},
+				{Role: "tool", ToolCallId: "call_b", Content: "result b"},
+			},
+			wantTexts:    []string{"..."},
+			wantToolUses: []string{"call_a", "call_b"},
+		},
+		{
+			name: "tool calls followed by plain text",
+			messages: []dto.Message{
+				{Role: "user", Content: "Look up a."},
+				assistant(nil, toolCall("call_a")),
+				assistant("Checking a.", nil),
+				{Role: "tool", ToolCallId: "call_a", Content: "result a"},
+			},
+			wantTexts:    []string{"Checking a."},
+			wantToolUses: []string{"call_a"},
+		},
+		{
+			name: "literal ellipsis with tool calls is preserved",
+			messages: []dto.Message{
+				{Role: "user", Content: "Look up a and b."},
+				assistant("...", toolCall("call_a")),
+				assistant("Checking b.", toolCall("call_b")),
+				{Role: "tool", ToolCallId: "call_a", Content: "result a"},
+				{Role: "tool", ToolCallId: "call_b", Content: "result b"},
+			},
+			wantTexts:    []string{"... Checking b."},
+			wantToolUses: []string{"call_a", "call_b"},
+		},
+		{
+			name: "literal ellipsis replacing a placeholder survives the next merge",
+			messages: []dto.Message{
+				{Role: "user", Content: "Look up a."},
+				assistant(nil, toolCall("call_a")),
+				assistant("...", nil),
+				assistant("Checking a.", nil),
+				{Role: "tool", ToolCallId: "call_a", Content: "result a"},
+			},
+			wantTexts:    []string{"... Checking a."},
+			wantToolUses: []string{"call_a"},
+		},
+		{
+			name: "literal ellipsis before tool calls survives repeated merges",
+			messages: []dto.Message{
+				{Role: "user", Content: "Look up a."},
+				assistant("...", nil),
+				assistant("", toolCall("call_a")),
+				assistant("Checking a.", nil),
+				{Role: "tool", ToolCallId: "call_a", Content: "result a"},
+			},
+			wantTexts:    []string{"... Checking a."},
+			wantToolUses: []string{"call_a"},
+		},
+		{
+			name: "three tool-only assistants keep one placeholder",
+			messages: []dto.Message{
+				{Role: "user", Content: "Look up a, b and c."},
+				assistant(nil, toolCall("call_a")),
+				assistant("", toolCall("call_b")),
+				assistant("", toolCall("call_c")),
+				{Role: "tool", ToolCallId: "call_a", Content: "result a"},
+				{Role: "tool", ToolCallId: "call_b", Content: "result b"},
+				{Role: "tool", ToolCallId: "call_c", Content: "result c"},
+			},
+			wantTexts:    []string{"..."},
+			wantToolUses: []string{"call_a", "call_b", "call_c"},
+		},
+		{
+			name: "both assistants are plain text",
+			messages: []dto.Message{
+				{Role: "user", Content: "Hello."},
+				assistant("First.", nil),
+				assistant("Second.", nil),
+			},
+			wantTexts: []string{"First. Second."},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			maxTokens := uint(1024)
+			got, err := OpenAIChatRequestToClaudeMessages(context.Background(), nil, dto.GeneralOpenAIRequest{
+				Model:     "claude-test",
+				MaxTokens: &maxTokens,
+				Messages:  tt.messages,
+			})
+			require.NoError(t, err)
+
+			var wantToolResults []dto.ClaudeMediaMessage
+			for _, message := range tt.messages {
+				if message.Role == "tool" {
+					wantToolResults = append(wantToolResults, dto.ClaudeMediaMessage{
+						Type:      "tool_result",
+						ToolUseId: message.ToolCallId,
+						Content:   message.Content,
+					})
+				}
+			}
+			if len(wantToolResults) > 0 {
+				require.Len(t, got.Messages, 3)
+				assert.Equal(t, "user", got.Messages[2].Role)
+				assert.Equal(t, wantToolResults, got.Messages[2].Content)
+			} else {
+				require.Len(t, got.Messages, 2)
+			}
+			assert.Equal(t, "assistant", got.Messages[1].Role)
+
+			var texts, toolUses []string
+			switch content := got.Messages[1].Content.(type) {
+			case string:
+				texts = append(texts, content)
+			case []dto.ClaudeMediaMessage:
+				for _, block := range content {
+					switch block.Type {
+					case "text":
+						texts = append(texts, block.GetText())
+					case "tool_use":
+						toolUses = append(toolUses, block.Id)
+						assert.Equal(t, "lookup_"+block.Id, block.Name)
+						assert.Equal(t, map[string]any{"q": block.Id}, block.Input)
+					}
+				}
+			default:
+				require.Failf(t, "unexpected assistant content type", "%T", content)
+			}
+			assert.Equal(t, tt.wantTexts, texts)
+			assert.Equal(t, tt.wantToolUses, toolUses)
 		})
 	}
 }

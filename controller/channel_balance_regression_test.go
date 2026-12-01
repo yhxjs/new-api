@@ -2,6 +2,7 @@ package controller
 
 import (
 	"bytes"
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -422,7 +423,8 @@ func TestAutomaticBalanceRefreshClearsConcurrentFailureStamp(t *testing.T) {
 			require.NoError(t, db.Create(&channel).Error)
 			t.Cleanup(func() { require.NoError(t, db.Delete(&model.Channel{}, channel.Id).Error) })
 
-			require.NoError(t, updateAllChannelsBalance())
+			_, balanceErr := updateAllChannelsBalance(context.Background(), func(int, int) {})
+			require.NoError(t, balanceErr)
 
 			require.NoError(t, <-writeResult)
 			var stored model.Channel
@@ -456,7 +458,8 @@ func TestAutomaticBalanceRefreshFailurePreservesConcurrentChannelInfo(t *testing
 	require.NoError(t, db.Create(&channel).Error)
 	t.Cleanup(func() { require.NoError(t, db.Delete(&model.Channel{}, channel.Id).Error) })
 
-	require.NoError(t, updateAllChannelsBalance())
+	_, balanceErr := updateAllChannelsBalance(context.Background(), func(int, int) {})
+	require.NoError(t, balanceErr)
 	require.NoError(t, <-writeResult)
 	var stored model.Channel
 	require.NoError(t, db.First(&stored, channel.Id).Error)

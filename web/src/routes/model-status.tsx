@@ -19,12 +19,15 @@ For commercial licensing, please contact support@quantumnous.com
 import { createFileRoute, redirect } from '@tanstack/react-router'
 
 import { ModelStatusPage } from '@/features/model-status'
-import { getFreshModuleAccess } from '@/lib/nav-modules'
+import { getModuleAccessForGuard } from '@/lib/nav-modules'
 import { useAuthStore } from '@/stores/auth-store'
 
 export const Route = createFileRoute('/model-status')({
-  beforeLoad: async ({ location }) => {
-    const access = await getFreshModuleAccess('modelStatus')
+  beforeLoad: async ({ context, location }) => {
+    const access = await getModuleAccessForGuard(
+      context.queryClient,
+      'modelStatus'
+    )
     if (!access.enabled) {
       throw redirect({ to: '/' })
     }

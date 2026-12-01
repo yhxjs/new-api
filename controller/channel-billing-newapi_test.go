@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -408,7 +409,8 @@ func TestUpdateAllChannelsBalanceDoesNotDisableNewAPIChannelsOnZeroBalance(t *te
 	}})
 	require.NoError(t, model.DB.Create(channel).Error)
 
-	require.NoError(t, updateAllChannelsBalance())
+	_, balanceErr := updateAllChannelsBalance(context.Background(), func(int, int) {})
+	require.NoError(t, balanceErr)
 
 	var reloaded model.Channel
 	require.NoError(t, model.DB.First(&reloaded, channel.Id).Error)
@@ -458,7 +460,8 @@ func TestUpdateAllChannelsBalanceDisablesSubscriptionModeNewAPIOnZeroBalance(t *
 	}})
 	require.NoError(t, model.DB.Create(channel).Error)
 
-	require.NoError(t, updateAllChannelsBalance())
+	_, balanceErr := updateAllChannelsBalance(context.Background(), func(int, int) {})
+	require.NoError(t, balanceErr)
 
 	var reloaded model.Channel
 	require.NoError(t, model.DB.First(&reloaded, channel.Id).Error)
@@ -1001,6 +1004,7 @@ func TestUpdateAllChannelsBalanceSkipsDisabledNewAPI(t *testing.T) {
 	channel.Status = common.ChannelStatusEnabled
 	require.NoError(t, model.DB.Save(channel).Error)
 
-	require.NoError(t, updateAllChannelsBalance())
+	_, balanceErr := updateAllChannelsBalance(context.Background(), func(int, int) {})
+	require.NoError(t, balanceErr)
 	assert.False(t, called, "disabled New API channel balance queries must not reach the upstream")
 }

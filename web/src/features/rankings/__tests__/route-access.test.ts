@@ -16,13 +16,16 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { QueryClient } from '@tanstack/react-query'
 import { beforeEach, describe, expect, test, vi } from 'vitest'
 
 import { Route as RankingsRoute } from '../../../routes/rankings/route'
 import { Route as UserRankingsRoute } from '../../../routes/rankings/users'
 
+const queryClient = new QueryClient()
+
 const mocks = vi.hoisted(() => ({
-  getFreshModuleAccess: vi.fn(),
+  getModuleAccessForGuard: vi.fn(),
   getState: vi.fn(),
   redirect: vi.fn((options: Record<string, unknown>) =>
     Object.assign(new Error('redirect'), { options })
@@ -43,7 +46,7 @@ vi.mock('@/features/rankings/user-rankings-page', () => ({
 }))
 
 vi.mock('@/lib/nav-modules', () => ({
-  getFreshModuleAccess: mocks.getFreshModuleAccess,
+  getModuleAccessForGuard: mocks.getModuleAccessForGuard,
 }))
 
 vi.mock('@/stores/auth-store', () => ({
@@ -52,6 +55,7 @@ vi.mock('@/stores/auth-store', () => ({
 
 type BeforeLoad = (args: {
   context: {
+    queryClient?: QueryClient
     rankingsAccess?: {
       enabled: boolean
       requireAuth: boolean
@@ -72,7 +76,7 @@ function getBeforeLoad(route: unknown): BeforeLoad {
 
 describe('rankings route access', () => {
   beforeEach(() => {
-    mocks.getFreshModuleAccess.mockReset()
+    mocks.getModuleAccessForGuard.mockReset()
     mocks.getState.mockReset()
     mocks.redirect.mockClear()
   })
@@ -83,10 +87,10 @@ describe('rankings route access', () => {
       requireAuth: false,
       userLeaderboardEnabled: true,
     }
-    mocks.getFreshModuleAccess.mockResolvedValue(access)
+    mocks.getModuleAccessForGuard.mockResolvedValue(access)
 
     const result = await getBeforeLoad(RankingsRoute)({
-      context: {},
+      context: { queryClient },
       location: { href: '/rankings?period=month' },
       search: { period: 'month' },
     })
